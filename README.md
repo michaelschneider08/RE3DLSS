@@ -30,13 +30,16 @@ The upstream release DLL does not include this feature.
    filtering resolution. Missing inputs or unsupported contexts leave that signal alone.
 4. For flickering indirect light, start with **GI stability** at 0.75. Increase for
    steadier lighting or decrease if you see trailing. **GI smoothing** adds a second, depth-checked temporal
-   blend after AMD filtering. It defaults to 0.50. Set it to zero to compare AMD alone.
+   blend after AMD filtering. It defaults to 0.50. **GI spatial smoothing** averages nearby
+   lighting samples on similar surfaces to reduce blotches. It defaults to 0.45.
+   Set both smoothing sliders to zero to compare AMD alone.
    Turn off Reflections to isolate GI.
 5. **Redstone debug view** can split the scene (game left, Redstone right), show
    either lighting signal before and after AMD filtering, or amplify its absolute
    difference by 8. The difference shows changes, not a quality score. The selected
    signal must be enabled and running. Debug views reset when the game restarts.
-   Each frame count should advance in gameplay. If a view looks black, select
+   Move **Split position** across a fixed detail to compare the same surface.
+   Use **Off** to filter the whole screen. Each frame count should advance in gameplay. If a view looks black, select
    **Surface normals (check inputs)** to check the G-buffer, then adjust
    **Debug exposure (stops)** on a signal view. Exposure applies only to the
    visualization. The log records dispatch counts alongside rendered and presented
@@ -57,7 +60,9 @@ The DLL sends the preset to Lua at startup and on selection. Lua polls every 30
 frames. On systems without Present callbacks the plugin measures the final
 output draw for the display size. In gameplay the status should show both the
 actual input and output dimensions below 100%. At 2560×1440, Performance targets
-1280×720. Choose Native or the game's own slider to restore the prior behavior.
+1280×720. Check **Status → Full-resolution output blits** while playing.
+The count should advance below native resolution when RE3 records the final
+full-size draw. Native AA bypasses this draw. Choose Native or the game's own slider to restore the prior behavior.
 
 ## What's new in 2.0
 

@@ -27,7 +27,39 @@ Texture2D<float4> Velocity : register(t5);
 Texture2D<float4> History : register(t6);
 RWTexture2D<float4> PackedCoCg : register(u1);
 RWTexture2D<float4> NextHistory : register(u2);
-cbuffer GIParams : register(b0) { float Blend : packoffset(c9.w); };
+cbuffer GIParams : register(b0) {
+    float Spatial : packoffset(c0.x);
+    float Blend : packoffset(c9.w);
+};
+
+// Sample only indirect radiance. Reject depth breaks, off-axis surfaces,
+// material changes and extreme radiance differences before averaging.
+float3 SpatialGI(int2 p, int2 size, float3 center, float z) {
+    if (Spatial <= 0 || abs(z) < 0.001) return center;
+    float4 surface = Normals[p];
+    float3 n = DecodeOct(surface.xy);
+    float3 sum = center;
+    float weights = 1;
+    float3 luma = float3(0.25,0.5,0.25);
+    float y = dot(center,luma);
+    float dz = max(0.01,abs(z)*0.02);
+    const int2 offsets[8] = {int2(2,0),int2(-2,0),int2(0,2),int2(0,-2),
+                             int2(-4,-4),int2(4,-4),int2(-4,4),int2(4,4)};
+    [unroll] for (int i=0;i<8;++i) {
+        int2 q = clamp(p+offsets[i],0,size-1);
+        float4 other = Normals[q];
+        float3 light = clamp(Result[q].rgb,0,65504);
+        float v = dot(light,luma);
+        float weight = saturate(1-abs(LinearDepth[q]-z)/dz);
+        weight *= saturate(1-12*(1-dot(n,DecodeOct(other.xy))));
+        weight *= saturate(1-4*abs(other.w-surface.w));
+        weight *= saturate(1-abs(y-v)/(0.003+0.75*(y+v)));
+        weight *= i<4 ? 1.0 : 0.5;
+        sum += light*weight;
+        weights += weight;
+    }
+    return lerp(center,sum/weights,Spatial);
+}
 
 // Reproject in signal pixels, reject newly visible surfaces and clamp the
 // previous light to the current neighborhood before blending. Alpha holds Z.
@@ -82,6 +114,7 @@ void main(uint2 p : SV_DispatchThreadID) {
     float3 rgb = clamp(Result[p].rgb, 0, 65504);
 #ifdef GI
     float z = LinearDepth[p];
+    rgb = SpatialGI(p,uint2(w,h),rgb,z);
     rgb = clamp(Stabilize(p,uint2(w,h),rgb,z),0,65504);
     NextHistory[p] = float4(rgb,clamp(z,-65504,65504));
 #endif

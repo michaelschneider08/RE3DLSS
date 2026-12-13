@@ -136,6 +136,8 @@ struct Settings {
     bool redstone = false, rayGI = true, raySpec = true;
     float giStability = 0.75f;
     float giSmoothing = 0.5f;
+    float giSpatial = 0.45f;
+    float raySplit = 0.5f;
     float rayDebugGain = 4.f;  // stops, diagnostic display only
     int rayDebug = 0;  // session only
     bool rr = false;
@@ -181,6 +183,7 @@ void LoadSettings() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "FSRRayGI", g_set.rayGI);
     reshade::get_config_value(nullptr, RD_PRODUCT, "FSRGIStability", g_set.giStability);
     reshade::get_config_value(nullptr, RD_PRODUCT, "FSRGISmoothing", g_set.giSmoothing);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FSRGISpatial", g_set.giSpatial);
     reshade::get_config_value(nullptr, RD_PRODUCT, "FSRRayReflections", g_set.raySpec);
     reshade::get_config_value(nullptr, RD_PRODUCT, "RrModel", g_set.rrPreset);
     if (g_set.rrPreset != 0 && (g_set.rrPreset < 4 || g_set.rrPreset > 6)) g_set.rrPreset = 0;
@@ -209,6 +212,7 @@ void SaveSettings() {
     reshade::set_config_value(nullptr, RD_PRODUCT, "FSRRayGI", g_set.rayGI);
     reshade::set_config_value(nullptr, RD_PRODUCT, "FSRGIStability", g_set.giStability);
     reshade::set_config_value(nullptr, RD_PRODUCT, "FSRGISmoothing", g_set.giSmoothing);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "FSRGISpatial", g_set.giSpatial);
     reshade::set_config_value(nullptr, RD_PRODUCT, "FSRRayReflections", g_set.raySpec);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RrModel", g_set.rrPreset);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RrDenoiser", g_set.rrDenoise);
@@ -456,7 +460,7 @@ resource PixelSrv(device* dev, const StageState& st, uint32_t reg) {
     return PixelSrvSlot(dev, st, reg, &s) ? ViewResource(s.view) : resource{0};
 }
 
-bool TableCbv(device* dev, const StageState& st, uint32_t reg, buffer_range* out) {
+bool TableCbv(device* dev, const StageState& st, uint32_t reg, buffer_range* out, Slot* pixelSlot = nullptr) {
     descriptor_tracking* dt = dev->get_private_data<descriptor_tracking>();
     if (!dt) return false;
     for (uint32_t i = 0; i < st.tables.size(); ++i) {
@@ -466,6 +470,7 @@ bool TableCbv(device* dev, const StageState& st, uint32_t reg, buffer_range* out
         for (uint32_t r = 0; r < p.descriptor_table.count; ++r) {
             const descriptor_range& range = p.descriptor_table.ranges[r];
             if (range.type != descriptor_type::constant_buffer) continue;
+            if (pixelSlot && (range.visibility & shader_stage::pixel) == 0) continue;
             if (range.dx_register_space != 0) continue;
             if (reg < range.dx_register_index || reg - range.dx_register_index >= range.count) continue;
             const uint32_t binding = range.binding + (reg - range.dx_register_index);
@@ -474,6 +479,11 @@ bool TableCbv(device* dev, const StageState& st, uint32_t reg, buffer_range* out
             dev->get_descriptor_heap_offset(st.tables[i], binding, 0, &heap, &offset);
             const buffer_range b = dt->get_buffer_range(heap, offset);
             if (b.buffer.handle) {
+                if (pixelSlot) {
+                    pixelSlot->table = st.tables[i];
+                    pixelSlot->binding = binding;
+                    pixelSlot->type = range.type;
+                }
                 if (out) *out = b;
                 return true;
             }
@@ -833,6 +843,7 @@ bool SceneInfoCopy(device* dev, const float* scene, uint32_t w, uint32_t h, buff
 
 // The frame being upscaled: set at TAA, used by the passes after it (one command list, in order).
 struct UpscaleFrame {
+    std::string pendingMode;
     bool active = false;  // set at TAA, cleared after the copy (or at the next TAA)
     bool bloomDone = false, tonemapDone = false, sharpenDone = false;
     Texture* final = nullptr;  // what goes over the game's stretch
@@ -1958,6 +1969,13 @@ bool OnTaa(command_list* cl, ListState& s) {
     if (g_replaced == 120 || g_replaced % 1800 == 0)
         Log("Upscaler: %llu rendered, %llu presents, GI %llu, specular %llu",
             g_replaced, g_presentCount.load(), giRays.dispatches, rays.dispatches);
+    if (upscale) {
+        // A successful SDK dispatch only fills X. Report success when the
+        // game's final stretch has actually been replaced.
+        g_up.pendingMode = mode;
+        return replaced;
+    }
+    g_up.pendingMode.clear();
     if (g_replaced == 1 || !g_lastError.empty() || mode != g_mode)
         Log("Upscaler running: %s, jitter %.3f %.3f px%s", mode.c_str(), jitterX, jitterY, reset ? ", reset" : "");
     g_mode = mode;
@@ -1994,21 +2012,52 @@ bool RedrawAtOutputSize(command_list* cl, ListState& s, uint32_t reg, Texture& s
     device* dev = cl->get_device();
     Slot slot;
     float scene[kSceneInfoFloats];
-    // The draw must get SceneInfo for the output size through its root CBV b0, so that has to exist.
-    const std::vector<uint32_t> sceneParams = SceneInfoParams(dev, s.graphics);
-    if (!PixelSrvSlot(dev, s.graphics, reg, &slot) || sceneParams.empty() || !ReadSceneInfo(dev, s, scene)) {
-        Fail(std::string(name) + " inputs not found: game's upscaling used");
+    // Some D3D12 backends put pixel b0 in the draw's descriptor table
+    // instead of a root CBV. Resolve the same binding for both read and write.
+    auto sceneParams = SceneInfoParams(dev, s.graphics);
+    Slot tableSlot;
+    buffer_range tableRange = {};
+    const bool table = TableCbv(dev, s.graphics, 0, &tableRange, &tableSlot);
+    auto fallback = [&](const char* why) {
+        if (g_up.tonemapDone) {
+            static bool logged = false;
+            if (!logged) Log("Optional sharpening skipped: %s. Using full-size tonemap.",why);
+            logged = true;
+            return false;
+        }
+        Fail(std::string(name) + ": " + why + ", game's upscaling used");
+        g_up.active = false;
         return false;
+    };
+    if (!PixelSrvSlot(dev,s.graphics,reg,&slot)) return fallback("pixel t0 missing");
+    if (table) {
+        std::string how;
+        if (!ReadBuffer(dev,tableRange,sizeof(scene),scene,&how)) return fallback("pixel table b0 unreadable");
+    } else {
+        if (sceneParams.empty()) return fallback("no b0 binding");
+        if (!ReadSceneInfo(dev,s,scene)) return fallback("root b0 unreadable");
     }
     const resource target = ViewResource(s.rtvs[0]);
-    if (!target.handle) return false;
+    if (!target.handle) return fallback("render target missing");
     const format fmt = dev->get_resource_desc(target).texture.format;
     if (!Ensure(dev, dst, src.w, src.h, fmt,
                 resource_usage::render_target | resource_usage::copy_source | resource_usage::shader_resource,
                 resource_usage::render_target, name))
-        return false;
+        return fallback("output texture allocation failed");
     buffer_range cb;
-    if (!SceneInfoCopy(dev, scene, src.w, src.h, &cb)) return false;
+    if (!SceneInfoCopy(dev, scene, src.w, src.h, &cb)) return fallback("scene buffer allocation failed");
+
+    if (table) {
+        descriptor_table_update cu = {};
+        cu.table = tableSlot.table;
+        cu.binding = tableSlot.binding;
+        cu.count = 1;
+        cu.type = descriptor_type::constant_buffer;
+        cu.descriptors = &cb;
+        dev->update_descriptor_tables(1,&cu);
+        static int logged = 0;
+        if (++logged <= 4) Log("%s: redirected pixel table b0 at slot %u to %ux%u",name,cu.binding,src.w,src.h);
+    }
 
     // The slot now shows src (the render-size draw that read it is skipped).
     NotePatch(slot, g_frame);
@@ -2056,7 +2105,10 @@ bool OnSharpen(command_list* cl, ListState& s) {
     std::lock_guard<std::mutex> lock(g_resMutex);
     if (!g_up.active || !g_up.tonemapDone || g_up.sharpenDone || !g_y.srv.handle) return false;
     if (kSharpenOptional && !g_set.sharpen) return false;
-    if (!RedrawAtOutputSize(cl, s, 0, g_y, g_z, "sharpened", true)) return false;
+    if (!RedrawAtOutputSize(cl, s, 0, g_y, g_z, "sharpened", true)) {
+        // Sharpening is optional. The full-resolution tonemapped Y is valid.
+        return false;
+    }
     g_up.sharpenDone = true;
     g_up.final = &g_z;
     return false;  // the game's draw runs, at output size
@@ -2113,6 +2165,18 @@ pipeline BlitPipeline(device* dev, format fmt) {
     return p;
 }
 
+uint64_t g_outputCopies = 0;
+void CompleteOutput() {
+    std::lock_guard<std::mutex> status(g_statusMutex);
+    ++g_outputCopies;
+    if (g_up.pendingMode != g_mode || !g_lastError.empty() || g_outputCopies % 1800 == 0)
+        Log("Output blit recorded: %s (%llu frames)",g_up.pendingMode.c_str(),g_outputCopies);
+    g_mode = g_up.pendingMode;
+    g_lastError.clear();
+    g_lastRun = g_frame + 1;
+    g_up.active = false;
+}
+
 bool OnCopy(command_list* cl, ListState& s) {
     std::lock_guard<std::mutex> lock(g_resMutex);
     if (!g_up.active || !g_up.tonemapDone || !g_up.final || !g_up.final->srv.handle) return false;
@@ -2122,7 +2186,8 @@ bool OnCopy(command_list* cl, ListState& s) {
     if (!target.handle) return false;
     const resource_desc td = dev->get_resource_desc(target);
     const pipeline blit = BlitPipeline(dev, td.texture.format);
-    if (td.texture.width < src.w || td.texture.height < src.h || td.texture.samples > 1 || !blit.handle) {
+    if (td.texture.width != src.w || td.texture.height != src.h || td.texture.samples > 1 || !blit.handle) {
+        g_up.active = false;
         Fail("output target " + std::to_string(td.texture.width) + "x" + std::to_string(td.texture.height) + " format " +
              std::to_string(static_cast<unsigned>(td.texture.format)) + " doesn't take the " + std::to_string(src.w) +
              "x" + std::to_string(src.h) + " image: game's upscaling used");
@@ -2143,7 +2208,7 @@ bool OnCopy(command_list* cl, ListState& s) {
     cl->draw(3, 1, 0, 0);
     Restore(cl, s);
     RestoreTargets(cl, s);
-    g_up.active = false;
+    CompleteOutput();
     return true;
 }
 
@@ -2212,7 +2277,7 @@ bool OnFinalCompute(command_list* cl, ListState& s) {
     Restore(cl, s);
     RestoreTargets(cl, s);
     s.redirected = false;  // everything is the game's again
-    g_up.active = false;
+    CompleteOutput();
     s.snapTex = target, s.snapState = resource_usage::unordered_access;  // the scene before the HUD
     return true;
 }
@@ -2543,6 +2608,14 @@ bool UpscalerOnDraw(command_list* cl, uint32_t vertices, uint32_t instances) {
         return replaced;
     }
     if (id == kOutputPs) {
+        {
+            std::lock_guard<std::mutex> lock(g_resMutex);
+            if (g_up.active) {
+                Fail(g_up.tonemapDone ? "Output blit missed: game's upscaling used" :
+                                       "Tonemap pass missed: game's upscaling used");
+                g_up.active = false;
+            }
+        }
         NoteOutputPass(cl, *s, vertices, instances);
         ObserveOutput(cl,*s,true);
     } else if (id == kCopyPs) ObserveOutput(cl,*s,false);
@@ -2646,9 +2719,12 @@ std::string UpscalerHeadline(bool* warn) {
         std::lock_guard<std::mutex> lock(g_resMutex);
         frame = g_frame, lastRun = g_lastRun;
     }
+    if (!err.empty()) {
+        *warn = true;
+        return "Upscaling: " + err;
+    }
     if (lastRun && frame < lastRun + 30) return "Upscaling: " + mode;
     *warn = true;
-    if (!err.empty()) return "Upscaling not running: " + err;
     return "Upscaling waits for the game's TAA: keep Anti-Aliasing on TAA (menus don't use it)";
 }
 
@@ -2734,6 +2810,8 @@ void UpscalerOverlay() {
                 changed |= ImGui::SliderFloat("GI smoothing", &g_set.giSmoothing, 0.f, 0.9f, "%.2f");
                 Help("Blends motion-compensated lighting history after AMD denoising. Zero disables extra smoothing. "
                      "Reduce it if moving objects leave trails.");
+                changed |= ImGui::SliderFloat("GI spatial smoothing", &g_set.giSpatial, 0.f, 1.f, "%.2f");
+                Help("Softens patches of indirect light on similar surfaces before temporal smoothing. Zero disables it.");
             }
             changed |= ImGui::Checkbox("Reflections", &g_set.raySpec);
             static const char* views[] = {"Off", "Game left / Redstone right", "GI before", "GI after",
@@ -2742,6 +2820,8 @@ void UpscalerOverlay() {
             if (ImGui::Combo("Redstone debug view", &g_set.rayDebug, views, 9))
                 Log("Redstone view: %s", views[g_set.rayDebug]);
             Help("Split compares the final scene. Signal views isolate the selected lighting before and after AMD denoising.");
+            if (g_set.rayDebug == 1)
+                ImGui::SliderFloat("Split position", &g_set.raySplit, 0.01f, 0.99f, "%.2f");
             if (g_set.rayDebug >= 2 && g_set.rayDebug <= 7) {
                 ImGui::SliderFloat("Debug exposure (stops)", &g_set.rayDebugGain, 0.f, 12.f, "%.1f");
                 if (g_set.rayDebug < 5 ? !g_set.rayGI : !g_set.raySpec)
@@ -2809,6 +2889,7 @@ void UpscalerOverlay() {
         {
             std::lock_guard<std::mutex> lock(g_statusMutex);
             err = g_lastError;
+            ImGui::TextDisabled("Full-resolution output blits: %llu",g_outputCopies);
         }
         if (g_set.enabled && !err.empty()) ImGui::TextColored(kWarn, "Last problem: %s", err.c_str());
         if (g_set.rr) {

@@ -3,6 +3,7 @@ struct RayState {
     Texture raw, ray, backup, packed, result, guides[5], packedCoCg, backupCoCg;
     Texture history[2];
     int latest = -1;
+    uint32_t depthWidth = 0, depthHeight = 0;
     pipeline_layout layout[3] = {};
     pipeline pipe[3] = {};
     // The last completed TAA replacement identifies the next RT -> TAA interval.
@@ -97,7 +98,7 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
         if (!fsr::PrepareRay(true,w,h,status)) return false;
     }
     if (td.texture.width != w || td.texture.height != h || td.texture.format != format::r32_uint ||
-        dd.texture.width < w || dd.texture.height < h || bd.texture.width != dd.texture.width ||
+        !dd.texture.width || !dd.texture.height || bd.texture.width != dd.texture.width ||
         nd.texture.width != dd.texture.width || bd.texture.height != dd.texture.height ||
         nd.texture.height != dd.texture.height) return status = "Unexpected RT dimensions", false;
     float scene[kSceneInfoFloats] = {};
@@ -113,7 +114,10 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
     in.jx = JitterX(scene,w);
     in.jy = JitterY(scene,h);
     in.proj[8] = in.proj[9] = 0;
-    in.reset = rays.last == ~0ull || rays.last + 1 != g_replaced || CameraCut(scene) || rays.result.w != w || rays.result.h != h;
+    // RE3 can keep 1920x1080 signal textures even for a 1280x720 G-buffer.
+    // The guide shader maps signal centers to depth texels in normalized UVs.
+    in.reset = rays.depthWidth != dd.texture.width || rays.depthHeight != dd.texture.height ||
+               rays.last == ~0ull || rays.last + 1 != g_replaced || CameraCut(scene) || rays.result.w != w || rays.result.h != h;
     float constants[40] = {};
     memcpy(constants,scene+56,64);
     memcpy(constants+16,scene+kPrevViewProj,64);
@@ -153,6 +157,7 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
     if (gi) {
         for (auto& t : rays.history)
             if (!ensure(t,half4)) return status = "GI history allocation failed", false;
+        // The pack shader can reuse c0.x after the guide shader has run.
         constants[39] = (in.reset || rays.latest < 0) ? 0.f : smoothing;
     }
     auto run = [&](int pass, resource_view* srvs, resource_view* uavs) {
@@ -195,6 +200,7 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
                                   rays.guides[0].srv,rays.guides[1].srv,rays.history[1-next].srv};
     resource_view packOutputs[] = {rays.packed.rtv,rays.packedCoCg.rtv,rays.history[next].rtv};
     if (gi) Transition(cl,rays.packedCoCg,write);
+    if (gi) constants[0] = std::fmin(1.f,std::fmax(0.f,g_set.giSpatial));
     run(1,packInputs,packOutputs);
     if (gi) {
         Transition(cl,rays.packedCoCg,src);
@@ -206,7 +212,10 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
     swaps[0] = {target,state,&rays.backup,&rays.packed};
     if (gi) swaps[1] = {chroma,g_rt.states[chroma.handle],&rays.backupCoCg,&rays.packedCoCg};
     memcpy(rays.eye,constants+32,sizeof(rays.eye));
-    if (in.reset) Log("FSR Ray Regeneration: filtering %s at %ux%u (history reset)", gi ? "diffuse GI" : "reflections", w, h);
+    rays.depthWidth = dd.texture.width;
+    rays.depthHeight = dd.texture.height;
+    if (in.reset) Log("FSR Ray Regeneration: filtering %s at %ux%u, depth %ux%u (history reset)",
+                      gi ? "diffuse GI" : "reflections", w, h,rays.depthWidth,rays.depthHeight);
     rays.last = g_replaced;
     ++rays.dispatches;
     if (rays.dispatches == 2 || rays.dispatches == 120 || rays.dispatches % 1800 == 0)
@@ -277,7 +286,8 @@ bool RayPass(command_list* cl, const ListState& s, uint32_t id, uint32_t x, uint
         cl->copy_resource(target,backup->res);
         cl->barrier(target,src,dst);
         if (g_set.rayDebug == 1) {
-            subresource_box box = {packed->w/2,0,0,packed->w,packed->h,1};
+            const auto left = static_cast<uint32_t>(g_set.raySplit*packed->w);
+            subresource_box box = {left,0,0,packed->w,packed->h,1};
             cl->copy_texture_region(packed->res,0,&box,target,0,&box);
         } else cl->copy_resource(packed->res,target);
         cl->barrier(target,dst,state);
