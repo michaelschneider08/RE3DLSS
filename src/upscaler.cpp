@@ -848,6 +848,7 @@ struct UpscaleFrame {
     bool bloomDone = false, tonemapDone = false, sharpenDone = false;
     Texture* final = nullptr;  // what goes over the game's stretch
     uint64_t lastFrame = UINT64_MAX;  // last present count with upscaling
+    resource gameTone{}, gameSharp{}, gameDepth{};
     resource taaOut = {0};     // the game's TAA target (bloom's last upsample adds into it)
 } g_up;
 
@@ -1755,6 +1756,32 @@ ID3D12Resource* EffectMask(device* dev, const ListState& s) {
     return reinterpret_cast<ID3D12Resource*>(m.handle);
 }
 
+// Proton may never deliver Present and menu output draws can be a different size.
+// Only trust a fallback when BOTH dimensions agree with the active render preset.
+int fallbackWidth = 0, fallbackHeight = 0;
+void ResolveDisplay(uint32_t rw, uint32_t rh) {
+    if (g_presentCount.load() || !g_set.upscale || !g_set.mode) return;
+    const float scale = kModes[g_set.mode].scale;
+    auto matches = [&](int w, int h) {
+        return w >= 320 && h >= 180 && w <= 16384 && h <= 16384 &&
+               fabsf(w * scale - rw) <= 2 && fabsf(h * scale - rh) <= 2;
+    };
+    if (matches(g_outW, g_outH)) return;
+    int w = fallbackWidth, h = fallbackHeight;
+    if (!matches(w, h)) {
+        HWND window = GetForegroundWindow();
+        DWORD pid = 0;
+        RECT rect{};
+        if (!window || !GetWindowThreadProcessId(window, &pid) || pid != GetCurrentProcessId() ||
+            !GetClientRect(window, &rect) || !matches(rect.right, rect.bottom)) return;
+        w = rect.right;
+        h = rect.bottom;
+    }
+    Log("Display from preset-matched fallback: %ux%u -> %dx%d", rw, rh, w, h);
+    g_outW = w;
+    g_outH = h;
+}
+
 bool OnTaa(command_list* cl, ListState& s) {
     device* dev = cl->get_device();
     const resource depth = PixelSrv(dev, s.graphics, kTaaDepth);
@@ -1783,7 +1810,7 @@ bool OnTaa(command_list* cl, ListState& s) {
     const resource_desc td = dev->get_resource_desc(target);
     uint32_t renderW, renderH;
     RenderSize(dev, color, scene, &renderW, &renderH);
-    g_renderScale = g_outW ? static_cast<float>(renderW) / g_outW : 1.0f;
+
 
     // Which upscaler: Auto takes DLSS when NGX starts (RTX cards), FSR 3/4 otherwise.
     ID3D12Device* d3d = reinterpret_cast<ID3D12Device*>(dev->get_native());
@@ -1805,6 +1832,12 @@ bool OnTaa(command_list* cl, ListState& s) {
     }
 
     std::lock_guard<std::mutex> lock(g_resMutex);
+    ResolveDisplay(renderW, renderH);
+    g_renderScale = g_outW ? static_cast<float>(renderW) / g_outW : 1.0f;
+    if (g_up.active) {
+        Fail("Previous frame missed full-resolution output");
+        g_up.active = false;
+    }
     const bool upscale = g_set.upscale && g_outW && g_outH && renderW < g_outW && renderH < g_outH &&
                          renderW * 3 + 16 >= g_outW && renderH * 3 + 16 >= g_outH;  // DLSS goes down to a third (1278 x 3 = 3834)
     const uint32_t outW = upscale ? g_outW : td.texture.width, outH = upscale ? g_outH : td.texture.height;
@@ -1951,6 +1984,8 @@ bool OnTaa(command_list* cl, ListState& s) {
         g_up.final = nullptr;
         g_up.lastFrame = g_frame;
         g_up.taaOut = target;
+        g_up.gameDepth = depth;
+        g_up.gameTone = g_up.gameSharp = resource{};
         replaced = false;
     } else {
         Transition(cl, g_x, resource_usage::copy_source);
@@ -2094,6 +2129,7 @@ bool OnTonemap(command_list* cl, ListState& s) {
     std::lock_guard<std::mutex> lock(g_resMutex);
     if (!g_up.active || g_up.tonemapDone || !g_x.srv.handle) return false;
     if (!RedrawAtOutputSize(cl, s, kTonemapColor, g_x, g_y, "tonemapped", true)) return false;
+    g_up.gameTone = ViewResource(s.rtvs[0]);
     g_up.tonemapDone = true;
     g_up.final = &g_y;
     return false;  // the game's draw runs, at output size
@@ -2104,6 +2140,7 @@ bool OnTonemap(command_list* cl, ListState& s) {
 bool OnSharpen(command_list* cl, ListState& s) {
     std::lock_guard<std::mutex> lock(g_resMutex);
     if (!g_up.active || !g_up.tonemapDone || g_up.sharpenDone || !g_y.srv.handle) return false;
+    g_up.gameSharp = ViewResource(s.rtvs[0]);
     if (kSharpenOptional && !g_set.sharpen) return false;
     if (!RedrawAtOutputSize(cl, s, 0, g_y, g_z, "sharpened", true)) {
         // Sharpening is optional. The full-resolution tonemapped Y is valid.
@@ -2177,7 +2214,7 @@ void CompleteOutput() {
     g_up.active = false;
 }
 
-bool OnCopy(command_list* cl, ListState& s) {
+bool OnCopy(command_list* cl, ListState& s, bool original = true) {
     std::lock_guard<std::mutex> lock(g_resMutex);
     if (!g_up.active || !g_up.tonemapDone || !g_up.final || !g_up.final->srv.handle) return false;
     Texture& src = *g_up.final;
@@ -2193,7 +2230,7 @@ bool OnCopy(command_list* cl, ListState& s) {
              "x" + std::to_string(src.h) + " image: game's upscaling used");
         return false;
     }
-    cl->draw(3, 1, 0, 0);  // the game's pass (output-size depth)
+    if (original) cl->draw(3, 1, 0, 0);  // the game's pass (output-size depth)
     Transition(cl, src, resource_usage::shader_resource);
     cl->bind_pipeline(pipeline_stage::all_graphics, blit);
     const dynamic_state topoState = dynamic_state::primitive_topology;
@@ -2532,11 +2569,43 @@ void EndRedirect(command_list* cl, ListState& s) {
     RestoreTargets(cl, s);
 }
 
+// Some builds use another CopyImageWithDepth permutation. Identify the
+// stretch by its actual scene inputs, never by resolution alone.
+static bool SceneStretch(command_list* cl, ListState& s, uint32_t id) {
+    if (s.rtvCount != 1) return false;
+    std::lock_guard<std::mutex> lock(g_resMutex);
+    if (!g_up.active || !g_up.tonemapDone || !g_up.final) return false;
+    const resource dst = ViewResource(s.rtvs[0]);
+    if (!dst.handle) return false;
+    device* dev = cl->get_device();
+    const auto d = dev->get_resource_desc(dst);
+    if (d.texture.width != g_up.final->w || d.texture.height != g_up.final->h) return false;
+    bool match = false;
+    for (unsigned i = 0; i < 4; ++i) {
+        const resource r = PixelSrv(dev, s.graphics, i);
+        if (r.handle && (r == g_up.gameTone || r == g_up.gameSharp ||
+            (s.dsv.handle && (r == g_up.taaOut || (i == 0 && r == g_up.gameDepth))))) match = true;
+    }
+    static unsigned traces = 0;
+    if (traces++ < 12) Log("Stretch candidate ps%08x %ux%u depth=%d match=%d", id,
+        d.texture.width, d.texture.height, int(s.dsv.handle != 0), int(match));
+    return match;
+}
+
+static void BeforeHud(command_list* cl, ListState& s) {
+    // Fallback for an unknown stretch: inject before the first HUD draw
+    // only into the scene texture positively identified by the output pass.
+    const auto hud = g_hudTexSeen.load();
+    if (g_set.enabled && hud && s.rtvCount == 1 && ViewResource(s.rtvs[0]).handle == hud)
+        OnCopy(cl, s, false);
+    SnapshotBeforeHud(cl, s);
+}
+
 void UpscalerBeforeDraw(command_list* cl) {
     if (ListState* s = State(cl)) {
         RunPending(cl, *s, false);
         EndRedirect(cl, *s);
-        SnapshotBeforeHud(cl, *s);
+        BeforeHud(cl, *s);
     }
 }
 
@@ -2598,7 +2667,7 @@ bool UpscalerOnDraw(command_list* cl, uint32_t vertices, uint32_t instances) {
     RunPending(cl, *s, false);
     EndRedirect(cl, *s);
     if (vertices != 3 || instances != 1) {
-        SnapshotBeforeHud(cl, *s);
+        BeforeHud(cl, *s);
         return false;
     }
     const uint32_t id = PipelinePs(s->pipe);
@@ -2626,7 +2695,8 @@ bool UpscalerOnDraw(command_list* cl, uint32_t vertices, uint32_t instances) {
         case kTonemapPs2: return OnTonemap(cl, *s);
         case kSharpenPs: return OnSharpen(cl, *s);
         case kCopyPs: return OnCopy(cl, *s);
-        default: return false;
+        case kOutputPs: return false;
+        default: return SceneStretch(cl, *s, id) && OnCopy(cl, *s);
     }
 }
 
@@ -2983,6 +3053,8 @@ void UpscalerOverlay() {
 
 void UpscalerInit() {
     LoadSettings();
+    reshade::get_config_value(nullptr, RD_PRODUCT, "OutputWidth", fallbackWidth);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "OutputHeight", fallbackHeight);
     // Publish the saved preset before Lua starts, even without a DXGI Present.
     WriteWantedScale();
     WriteWantedRt();
