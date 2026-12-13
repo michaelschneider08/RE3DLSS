@@ -271,6 +271,8 @@ private:
 
 // The state rdx knows a command list is in (for its own commands and for putting the game's back).
 struct ListActual {
+    D3D12_PRIMITIVE_TOPOLOGY gameTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    bool restoreTopology = false;
     ID3D12RootSignature* root[2] = {};  // graphics, compute: as last set by anyone
     ID3D12DescriptorHeap* heaps[2] = {};
     uint32_t heapCount = 0;

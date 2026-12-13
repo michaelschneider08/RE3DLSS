@@ -45,6 +45,7 @@ enum RdxSlot {
     kListCopyTextureRegion,
     kListCopyResource,
     kListResolveSubresource,
+    kListIASetPrimitiveTopology,
     kListRSSetViewports,
     kListRSSetScissorRects,
     kListSetPipelineState,

@@ -13,6 +13,63 @@ release v1.5.9.1 crashes with frame generation). **ReShade isn't needed any more
 calls itself. ReShade can stay installed for other add-ons such as RenoDX HDR, which still work
 with it.
 
+## Experimental AMD FSR Ray Regeneration (Redstone)
+
+This branch adds opt-in diffuse GI and reflection denoising. Build the plugin from this branch.
+The upstream release DLL does not include this feature.
+
+1. Use a supported Radeon RX 9000 series GPU and driver. Copy
+   `amd_fidelityfx_denoiser_dx12.dll` from the [AMD FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin)
+   beside `re3.exe` with the other FSR DLLs. The build script includes it in installs
+   and packages when present in `third_party/fidelityfx/bin`.
+2. Enable TAA and ray tracing in RE3. Choose FSR in RE3DLSS, then enable
+   **FSR Ray Regeneration (experimental)** under Ray tracing. The saved setting
+   is `FSRRayRegeneration`, off by default.
+3. Under the master toggle, select **Diffuse GI stabilization** and/or
+   **Reflections**. Both default on when the master is enabled. Each reports its own
+   filtering resolution. Missing inputs or unsupported contexts leave that signal alone.
+   **Fast Ray Regeneration** (default on, `FSRFastRays=1`) reduces each denoiser
+   dimension of at least 512 pixels by half. A 1920×1080 signal runs at 960×540
+   and is interpolated back before composition. This can soften reflections
+   and fine light boundaries. It leaves the display and FSR upscaler sizes unchanged.
+   Disable it for the original denoising resolution. Changing these toggles
+   resets both histories and exits debug views at the next ray tracing pass.
+4. For flickering indirect light, start with **GI stability** at 0.75. Increase for
+   steadier lighting or decrease if you see trailing. **GI smoothing** adds a second, depth-checked temporal
+   blend after AMD filtering. It defaults to 0.50. **GI spatial smoothing** averages nearby
+   lighting samples on similar surfaces to reduce blotches. It defaults to 0.45.
+   Set both smoothing sliders to zero to compare AMD alone.
+   Turn off Reflections to isolate GI.
+5. **Redstone debug view** can split the scene (game left, Redstone right), show
+   either lighting signal before and after AMD filtering, or amplify its absolute
+   difference by 8. The difference shows changes, not a quality score. The selected
+   signal must be enabled and running. Debug views reset when the game restarts.
+   Move **Split position** across a fixed detail to compare the same surface.
+   Use **Off** to filter the whole screen. Each frame count should advance in gameplay. If a view looks black, select
+   **Surface normals (check inputs)** to check the G-buffer, then adjust
+   **Debug exposure (stops)** on a signal view. Exposure applies only to the
+   visualization. The log records dispatch counts alongside rendered and presented
+   frames so dropped REFramework presentation callbacks can be diagnosed.
+
+Reflections use raw specular radiance and hit distance. GI uses RE3's filtered
+SH and CoCg as input to AMD's indirect diffuse denoiser, targeting residual noise.
+The plugin re-encodes the filtered light, retains the occlusion channel, and
+restores game history after composition. The game's own filtering still costs
+GPU time. The GI conversion is approximate. The game supplies no separate hit
+distance in these buffers, so GI uses a far-distance proxy. Camera reprojection
+does not account for independent object motion. Check for ghosting and changes
+in brightness. Run `python tests/redstone.py` for offline checks.
+
+### Render presets on Proton
+
+The DLL sends the preset to Lua at startup and on selection. Lua polls every 30
+frames. On systems without Present callbacks the plugin measures the final
+output draw for the display size. In gameplay the status should show both the
+actual input and output dimensions below 100%. At 2560×1440, Performance targets
+1280×720. Check **Status → Full-resolution output frames** while playing.
+The count should advance below native resolution when RE3 records the final
+full-size draw. Native AA bypasses this draw. Choose Native or the game's own slider to restore the prior behavior.
+
 ## What's new in 2.0
 
 - **2.0.3**: works with REFramework's stable release v1.5.9.1 too, and REFramework now comes
@@ -95,7 +152,7 @@ with it.
   makes the game ray trace its reflections at the full render resolution instead of a reduced one:
   sharper reflections, especially with Ray Reconstruction, at a GPU cost.
 - **Sharpening** (Settings tab, off by default): extra contrast-adaptive sharpening of the upscaled
-  image (AMD's RCAS): after DLSS and Ray Reconstruction, or FSR's own for FSR.
+  image (AMD's RCAS): at output resolution after FSR, DLSS or Ray Reconstruction. The plugin disables FSR's internal sharpening while this pass runs.
 - **Ray Reconstruction** (DLSS only, off by default): with the game's ray tracing on,
   NVIDIA's DLSS Ray Reconstruction 310.9.16 replaces DLSS Super Resolution. It upscales and cleans up
   the noise in the ray-traced reflections and lighting, with guides built from the game's

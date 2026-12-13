@@ -61,6 +61,11 @@
 #include <descriptor_tracking.hpp>  // rdx's (src/rdx)
 #include "blit_ps.h"  // kBlitPs, kBlitVs: blit.hlsl compiled by build.ps1
 #include "blit_vs.h"
+#include "redstone_cs.h"
+#include "pack_ray_cs.h"
+#include "gi_cs.h"
+#include "pack_gi_cs.h"
+#include "ray_debug_cs.h"
 #include "guide_cs.h"       // kGuideCs: guide.hlsl (Ray Reconstruction guides from the G-buffer)
 #include "guide_view_cs.h"  // kGuideViewCs: guide_view.hlsl (guide debug view)
 #include "rcas_cs.h"        // kRcasCs: rcas.hlsl (sharpening after DLSS)
@@ -128,6 +133,14 @@ struct Settings {
     // but noisy at the game's own (sparse half-size rays): 3 Auto (default since 2026-11-19, ini key
     // RrDenoiser so everyone moves to it once) picks 1 when the game traces at the render size, else 0.
     // guideView: debug view of one guide (not saved).
+    bool fastRays = true;
+    bool redstone = false, rayGI = true, raySpec = true;
+    float giStability = 0.75f;
+    float giSmoothing = 0.5f;
+    float giSpatial = 0.45f;
+    float raySplit = 0.5f;
+    float rayDebugGain = 4.f;  // stops, diagnostic display only
+    int rayDebug = 0;  // session only
     bool rr = false;
     int rrPreset = 0;
     int rrDenoise = 3;
@@ -167,6 +180,13 @@ void LoadSettings() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "Mode", g_set.mode);
     if (g_set.mode < 0 || g_set.mode >= kModeCount) g_set.mode = 0;
     reshade::get_config_value(nullptr, RD_PRODUCT, "RayReconstruction", g_set.rr);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FSRRayRegeneration", g_set.redstone);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FSRFastRays", g_set.fastRays);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FSRRayGI", g_set.rayGI);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FSRGIStability", g_set.giStability);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FSRGISmoothing", g_set.giSmoothing);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FSRGISpatial", g_set.giSpatial);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FSRRayReflections", g_set.raySpec);
     reshade::get_config_value(nullptr, RD_PRODUCT, "RrModel", g_set.rrPreset);
     if (g_set.rrPreset != 0 && (g_set.rrPreset < 4 || g_set.rrPreset > 6)) g_set.rrPreset = 0;
     reshade::get_config_value(nullptr, RD_PRODUCT, "RrDenoiser", g_set.rrDenoise);
@@ -190,6 +210,13 @@ void SaveSettings() {
     reshade::set_config_value(nullptr, RD_PRODUCT, "EffectMask", g_set.effectMask);
     reshade::set_config_value(nullptr, RD_PRODUCT, "Mode", g_set.mode);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RayReconstruction", g_set.rr);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "FSRRayRegeneration", g_set.redstone);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "FSRFastRays", g_set.fastRays);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "FSRRayGI", g_set.rayGI);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "FSRGIStability", g_set.giStability);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "FSRGISmoothing", g_set.giSmoothing);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "FSRGISpatial", g_set.giSpatial);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "FSRRayReflections", g_set.raySpec);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RrModel", g_set.rrPreset);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RrDenoiser", g_set.rrDenoise);
     reshade::set_config_value(nullptr, RD_PRODUCT, "MotionFix", g_set.mvFix);
@@ -436,7 +463,7 @@ resource PixelSrv(device* dev, const StageState& st, uint32_t reg) {
     return PixelSrvSlot(dev, st, reg, &s) ? ViewResource(s.view) : resource{0};
 }
 
-bool TableCbv(device* dev, const StageState& st, uint32_t reg, buffer_range* out) {
+bool TableCbv(device* dev, const StageState& st, uint32_t reg, buffer_range* out, Slot* pixelSlot = nullptr) {
     descriptor_tracking* dt = dev->get_private_data<descriptor_tracking>();
     if (!dt) return false;
     for (uint32_t i = 0; i < st.tables.size(); ++i) {
@@ -446,6 +473,7 @@ bool TableCbv(device* dev, const StageState& st, uint32_t reg, buffer_range* out
         for (uint32_t r = 0; r < p.descriptor_table.count; ++r) {
             const descriptor_range& range = p.descriptor_table.ranges[r];
             if (range.type != descriptor_type::constant_buffer) continue;
+            if (pixelSlot && (range.visibility & shader_stage::pixel) == 0) continue;
             if (range.dx_register_space != 0) continue;
             if (reg < range.dx_register_index || reg - range.dx_register_index >= range.count) continue;
             const uint32_t binding = range.binding + (reg - range.dx_register_index);
@@ -454,6 +482,11 @@ bool TableCbv(device* dev, const StageState& st, uint32_t reg, buffer_range* out
             dev->get_descriptor_heap_offset(st.tables[i], binding, 0, &heap, &offset);
             const buffer_range b = dt->get_buffer_range(heap, offset);
             if (b.buffer.handle) {
+                if (pixelSlot) {
+                    pixelSlot->table = st.tables[i];
+                    pixelSlot->binding = binding;
+                    pixelSlot->type = range.type;
+                }
                 if (out) *out = b;
                 return true;
             }
@@ -722,6 +755,7 @@ bool CameraCut(const float* scene) {
 
 std::mutex g_resMutex;  // everything in this section
 device* g_dev = nullptr;
+std::atomic<uint64_t> g_presentCount{0};
 uint64_t g_frame = 0;
 uint64_t g_lastRun = 0;  // g_frame + 1 when an upscaler last ran
 uint32_t g_outW = 0, g_outH = 0;  // the swap chain's size
@@ -812,10 +846,12 @@ bool SceneInfoCopy(device* dev, const float* scene, uint32_t w, uint32_t h, buff
 
 // The frame being upscaled: set at TAA, used by the passes after it (one command list, in order).
 struct UpscaleFrame {
+    std::string pendingMode;
     bool active = false;  // set at TAA, cleared after the copy (or at the next TAA)
     bool bloomDone = false, tonemapDone = false, sharpenDone = false;
     Texture* final = nullptr;  // what goes over the game's stretch
     uint64_t lastFrame = UINT64_MAX;  // last present count with upscaling
+    resource gameTone{}, gameSharp{}, gameDepth{};
     resource taaOut = {0};     // the game's TAA target (bloom's last upsample adds into it)
 } g_up;
 
@@ -1366,6 +1402,7 @@ void RtShowGuide(command_list* cl, resource output, int which, uint32_t renderW,
     cl->barrier(output, resource_usage::unordered_access, resource_usage::unordered_access);
 }
 
+void DestroyRays(device* dev);
 void RtDestroy(device* dev) {
     std::lock_guard<std::mutex> lock(g_rtMutex);
     for (auto& [k, v] : g_rt.views) dev->destroy_resource_view(v);
@@ -1378,6 +1415,7 @@ void RtDestroy(device* dev) {
     if (g_rt.layout.handle) dev->destroy_pipeline_layout(g_rt.layout);
     if (g_rt.viewLayout.handle) dev->destroy_pipeline_layout(g_rt.viewLayout);
     g_rt = RtState();
+    DestroyRays(dev);
 }
 
 // The render size: the colour texture's, or SceneInfo's screen size when the viewport is smaller.
@@ -1392,6 +1430,8 @@ void RenderSize(device* dev, resource color, const float* scene, uint32_t* w, ui
 // the pixel centre in render pixels (x right, y down). Confirmed in game with DLAA (0.1.0).
 float JitterX(const float* scene, uint32_t w) { return -scene[kProjElement0 + 2] * w * 0.5f * (g_set.flipJitterX ? -1 : 1); }
 float JitterY(const float* scene, uint32_t h) { return scene[kProjElement0 + 3] * h * 0.5f * (g_set.flipJitterY ? -1 : 1); }
+
+#include "redstone.inl"
 
 // ---------------------------------------------------------------- motion vectors without the jitter
 //
@@ -1621,10 +1661,9 @@ void OnBarrier(command_list* cl, uint32_t count, const resource* res, const reso
 // exposure of their own (auto-exposure), which can pump and ghost when the lighting changes.
 // ---------------------------------------------------------------- sharpening (RCAS)
 //
-// With the Sharpening slider above 0, DLSS / Ray Reconstruction write into g_xs and AMD's RCAS
-// (rcas.hlsl) writes the sharpened image into g_x, where DLSS's output normally goes; everything
-// after it is unchanged. FSR uses its own RCAS (the same slider). g_resMutex held.
-Texture g_xs;  // DLSS's output before sharpening
+// Both upscalers write into g_xs when the output-size RCAS pass is ready.
+// Otherwise they write to g_x directly. g_resMutex held.
+Texture g_xs;
 pipeline_layout g_rcasLayout = {0};
 pipeline g_rcasPipe = {0};
 bool g_rcasFailed = false;
@@ -1651,22 +1690,25 @@ bool RcasReady(device* dev) {
     if (!dev->create_pipeline_layout(3, params, &g_rcasLayout) || !dev->create_pipeline(g_rcasLayout, 1, &sub, &g_rcasPipe)) {
         g_rcasFailed = true;
         g_rcasPipe = {0};
-        Log("couldn't create the sharpening shader: DLSS isn't sharpened");
+        Log("couldn't create the sharpening shader: output sharpening unavailable");
         return false;
     }
     Log("sharpening shader (RCAS) created");
     return true;
 }
 
-// g_xs (DLSS's output) -> g_x, sharpened.
-void Sharpen(command_list* cl, device* dev) {
+// g_xs (upscaler output) -> g_x, sharpened.
+bool PrepareSharpen(device* dev) {
     if (g_xUavOf != g_x.res.handle) {
         if (g_xUav.handle) dev->destroy_resource_view(g_xUav);
         g_xUav = {0};
         dev->create_resource_view(g_x.res, resource_usage::unordered_access, resource_view_desc(g_x.fmt), &g_xUav);
         g_xUavOf = g_x.res.handle;
     }
-    if (!g_xUav.handle || !g_xs.srv.handle) return;
+    return g_xUav.handle && g_xs.srv.handle;
+}
+
+void Sharpen(command_list* cl) {
     Transition(cl, g_xs, resource_usage::shader_resource);
     Transition(cl, g_x, resource_usage::unordered_access);
     uint32_t params[8] = {};
@@ -1684,9 +1726,9 @@ void Sharpen(command_list* cl, device* dev) {
     u.descriptors = &g_xUav;
     cl->push_descriptors(shader_stage::all_compute, g_rcasLayout, 2, u);
     cl->dispatch((g_x.w + 7) / 8, (g_x.h + 7) / 8, 1);
-    Transition(cl, g_xs, resource_usage::unordered_access);  // DLSS writes it next frame
+    Transition(cl, g_xs, resource_usage::unordered_access);  // upscaler writes it next frame
     static bool logged = false;
-    if (!logged) logged = true, Log("DLSS output sharpened (RCAS, strength %.2f)", sharpness);
+    if (!logged) logged = true, Log("Output sharpened (RCAS, strength %.2f)", sharpness);
 }
 
 std::atomic<float> g_renderScale{1};  // render width / output width at the last TAA (1 when not upscaling)
@@ -1719,6 +1761,32 @@ ID3D12Resource* EffectMask(device* dev, const ListState& s) {
     return reinterpret_cast<ID3D12Resource*>(m.handle);
 }
 
+// Proton may never deliver Present and menu output draws can be a different size.
+// Only trust a fallback when BOTH dimensions agree with the active render preset.
+int fallbackWidth = 0, fallbackHeight = 0;
+void ResolveDisplay(uint32_t rw, uint32_t rh) {
+    if (g_presentCount.load() || !g_set.upscale || !g_set.mode) return;
+    const float scale = kModes[g_set.mode].scale;
+    auto matches = [&](int w, int h) {
+        return w >= 320 && h >= 180 && w <= 16384 && h <= 16384 &&
+               fabsf(w * scale - rw) <= 2 && fabsf(h * scale - rh) <= 2;
+    };
+    if (matches(g_outW, g_outH)) return;
+    int w = fallbackWidth, h = fallbackHeight;
+    if (!matches(w, h)) {
+        HWND window = GetForegroundWindow();
+        DWORD pid = 0;
+        RECT rect{};
+        if (!window || !GetWindowThreadProcessId(window, &pid) || pid != GetCurrentProcessId() ||
+            !GetClientRect(window, &rect) || !matches(rect.right, rect.bottom)) return;
+        w = rect.right;
+        h = rect.bottom;
+    }
+    Log("Display from preset-matched fallback: %ux%u -> %dx%d", rw, rh, w, h);
+    g_outW = w;
+    g_outH = h;
+}
+
 bool OnTaa(command_list* cl, ListState& s) {
     device* dev = cl->get_device();
     const resource depth = PixelSrv(dev, s.graphics, kTaaDepth);
@@ -1747,7 +1815,7 @@ bool OnTaa(command_list* cl, ListState& s) {
     const resource_desc td = dev->get_resource_desc(target);
     uint32_t renderW, renderH;
     RenderSize(dev, color, scene, &renderW, &renderH);
-    g_renderScale = g_outW ? static_cast<float>(renderW) / g_outW : 1.0f;
+
 
     // Which upscaler: Auto takes DLSS when NGX starts (RTX cards), FSR 3/4 otherwise.
     ID3D12Device* d3d = reinterpret_cast<ID3D12Device*>(dev->get_native());
@@ -1769,6 +1837,12 @@ bool OnTaa(command_list* cl, ListState& s) {
     }
 
     std::lock_guard<std::mutex> lock(g_resMutex);
+    ResolveDisplay(renderW, renderH);
+    g_renderScale = g_outW ? static_cast<float>(renderW) / g_outW : 1.0f;
+    if (g_up.active) {
+        Fail("Previous frame missed full-resolution output");
+        g_up.active = false;
+    }
     const bool upscale = g_set.upscale && g_outW && g_outH && renderW < g_outW && renderH < g_outH &&
                          renderW * 3 + 16 >= g_outW && renderH * 3 + 16 >= g_outH;  // DLSS goes down to a third (1278 x 3 = 3834)
     const uint32_t outW = upscale ? g_outW : td.texture.width, outH = upscale ? g_outH : td.texture.height;
@@ -1805,10 +1879,10 @@ bool OnTaa(command_list* cl, ListState& s) {
     const bool reset = CameraCut(scene);
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
     Transition(cl, g_x, resource_usage::unordered_access);
-    const bool sharpenDlss = tech == Tech::Dlss && g_set.sharpness >= 0.005f && RcasReady(dev) &&
+    const bool postSharpen = g_set.sharpness >= 0.005f && RcasReady(dev) &&
                              Ensure(dev, g_xs, outW, outH, td.texture.format, usage, resource_usage::unordered_access,
-                                    "DLSS output before sharpening");
-    if (sharpenDlss) Transition(cl, g_xs, resource_usage::unordered_access);
+                                    "Output before sharpening") && PrepareSharpen(dev);
+    if (postSharpen) Transition(cl, g_xs, resource_usage::unordered_access);
     // Motion for the upscaler: the game's velocity with this frame's jitter taken out (render
     // pixels), else the velocity as it is, scaled by the upscaler.
     ID3D12Resource* motionIn = reinterpret_cast<ID3D12Resource*>(motion.handle);
@@ -1827,7 +1901,7 @@ bool OnTaa(command_list* cl, ListState& s) {
         in.color = reinterpret_cast<ID3D12Resource*>(color.handle);
         in.depth = reinterpret_cast<ID3D12Resource*>(depth.handle);
         in.motion = motionIn;
-        in.output = reinterpret_cast<ID3D12Resource*>((sharpenDlss ? g_xs : g_x).res.handle);
+        in.output = reinterpret_cast<ID3D12Resource*>((postSharpen ? g_xs : g_x).res.handle);
         in.key = &g_x;  // one history, sharpened or not
         in.renderWidth = renderW, in.renderHeight = renderH;
         in.outputWidth = outW, in.outputHeight = outH;
@@ -1857,7 +1931,7 @@ bool OnTaa(command_list* cl, ListState& s) {
             }
         }
         ok = dlss::Evaluate(list, in, err);
-        if (ok && sharpenDlss) Sharpen(cl, dev);
+        if (ok && postSharpen) Sharpen(cl);
         if (ok && in.rr) {
             usedRr = true;
             g_rt.error.clear();
@@ -1873,7 +1947,7 @@ bool OnTaa(command_list* cl, ListState& s) {
         in.color = reinterpret_cast<ID3D12Resource*>(color.handle);
         in.depth = reinterpret_cast<ID3D12Resource*>(depth.handle);
         in.motion = motionIn;
-        in.output = reinterpret_cast<ID3D12Resource*>(g_x.res.handle);
+        in.output = reinterpret_cast<ID3D12Resource*>((postSharpen ? g_xs : g_x).res.handle);
         in.renderWidth = renderW, in.renderHeight = renderH;
         in.outputWidth = outW, in.outputHeight = outH;
         in.jitterX = jitterX, in.jitterY = jitterY;
@@ -1886,9 +1960,14 @@ bool OnTaa(command_list* cl, ListState& s) {
         in.cameraFar = 0;  // RE Engine: reversed Z, infinite far plane
         in.cameraFovY = yScale > 0.05f ? 2 * std::atan(1 / yScale) : 1.0f;
         in.metersPerUnit = 1.0f;  // RE Engine: metres
-        in.sharpness = g_set.sharpness;
+        in.sharpness = postSharpen ? 0.f : g_set.sharpness;
         in.reset = reset;
         ok = fsr::Evaluate(list, in, err);
+        if (ok && postSharpen) Sharpen(cl);
+        if (ok && g_set.redstone && g_set.rayDebug >= 2) {
+            std::lock_guard<std::mutex> rt(g_rtMutex);
+            ShowRayDebug(cl, g_x, g_set.rayDebug);
+        }
     }
     if (!ok) {
         Restore(cl, s);
@@ -1911,6 +1990,8 @@ bool OnTaa(command_list* cl, ListState& s) {
         g_up.final = nullptr;
         g_up.lastFrame = g_frame;
         g_up.taaOut = target;
+        g_up.gameDepth = depth;
+        g_up.gameTone = g_up.gameSharp = resource{};
         replaced = false;
     } else {
         Transition(cl, g_x, resource_usage::copy_source);
@@ -1924,7 +2005,19 @@ bool OnTaa(command_list* cl, ListState& s) {
     }
 
     std::lock_guard<std::mutex> slock(g_statusMutex);
-    if (!g_replaced++ || !g_lastError.empty() || mode != g_mode)
+    // Advance only after the debug pass has consumed this render's lighting.
+    ++g_replaced;
+    if (g_replaced == 120 || g_replaced % 1800 == 0)
+        Log("Upscaler: %llu rendered, %llu presents, GI %llu, specular %llu",
+            g_replaced, g_presentCount.load(), giRays.dispatches, rays.dispatches);
+    if (upscale) {
+        // A successful SDK dispatch only fills X. Report success when the
+        // game's final stretch has actually been replaced.
+        g_up.pendingMode = mode;
+        return replaced;
+    }
+    g_up.pendingMode.clear();
+    if (g_replaced == 1 || !g_lastError.empty() || mode != g_mode)
         Log("Upscaler running: %s, jitter %.3f %.3f px%s", mode.c_str(), jitterX, jitterY, reset ? ", reset" : "");
     g_mode = mode;
     g_lastError.clear();
@@ -1960,21 +2053,52 @@ bool RedrawAtOutputSize(command_list* cl, ListState& s, uint32_t reg, Texture& s
     device* dev = cl->get_device();
     Slot slot;
     float scene[kSceneInfoFloats];
-    // The draw must get SceneInfo for the output size through its root CBV b0, so that has to exist.
-    const std::vector<uint32_t> sceneParams = SceneInfoParams(dev, s.graphics);
-    if (!PixelSrvSlot(dev, s.graphics, reg, &slot) || sceneParams.empty() || !ReadSceneInfo(dev, s, scene)) {
-        Fail(std::string(name) + " inputs not found: game's upscaling used");
+    // Some D3D12 backends put pixel b0 in the draw's descriptor table
+    // instead of a root CBV. Resolve the same binding for both read and write.
+    auto sceneParams = SceneInfoParams(dev, s.graphics);
+    Slot tableSlot;
+    buffer_range tableRange = {};
+    const bool table = TableCbv(dev, s.graphics, 0, &tableRange, &tableSlot);
+    auto fallback = [&](const char* why) {
+        if (g_up.tonemapDone) {
+            static bool logged = false;
+            if (!logged) Log("Optional sharpening skipped: %s. Using full-size tonemap.",why);
+            logged = true;
+            return false;
+        }
+        Fail(std::string(name) + ": " + why + ", game's upscaling used");
+        g_up.active = false;
         return false;
+    };
+    if (!PixelSrvSlot(dev,s.graphics,reg,&slot)) return fallback("pixel t0 missing");
+    if (table) {
+        std::string how;
+        if (!ReadBuffer(dev,tableRange,sizeof(scene),scene,&how)) return fallback("pixel table b0 unreadable");
+    } else {
+        if (sceneParams.empty()) return fallback("no b0 binding");
+        if (!ReadSceneInfo(dev,s,scene)) return fallback("root b0 unreadable");
     }
     const resource target = ViewResource(s.rtvs[0]);
-    if (!target.handle) return false;
+    if (!target.handle) return fallback("render target missing");
     const format fmt = dev->get_resource_desc(target).texture.format;
     if (!Ensure(dev, dst, src.w, src.h, fmt,
                 resource_usage::render_target | resource_usage::copy_source | resource_usage::shader_resource,
                 resource_usage::render_target, name))
-        return false;
+        return fallback("output texture allocation failed");
     buffer_range cb;
-    if (!SceneInfoCopy(dev, scene, src.w, src.h, &cb)) return false;
+    if (!SceneInfoCopy(dev, scene, src.w, src.h, &cb)) return fallback("scene buffer allocation failed");
+
+    if (table) {
+        descriptor_table_update cu = {};
+        cu.table = tableSlot.table;
+        cu.binding = tableSlot.binding;
+        cu.count = 1;
+        cu.type = descriptor_type::constant_buffer;
+        cu.descriptors = &cb;
+        dev->update_descriptor_tables(1,&cu);
+        static int logged = 0;
+        if (++logged <= 4) Log("%s: redirected pixel table b0 at slot %u to %ux%u",name,cu.binding,src.w,src.h);
+    }
 
     // The slot now shows src (the render-size draw that read it is skipped).
     NotePatch(slot, g_frame);
@@ -2011,6 +2135,7 @@ bool OnTonemap(command_list* cl, ListState& s) {
     std::lock_guard<std::mutex> lock(g_resMutex);
     if (!g_up.active || g_up.tonemapDone || !g_x.srv.handle) return false;
     if (!RedrawAtOutputSize(cl, s, kTonemapColor, g_x, g_y, "tonemapped", true)) return false;
+    g_up.gameTone = ViewResource(s.rtvs[0]);
     g_up.tonemapDone = true;
     g_up.final = &g_y;
     return false;  // the game's draw runs, at output size
@@ -2021,8 +2146,12 @@ bool OnTonemap(command_list* cl, ListState& s) {
 bool OnSharpen(command_list* cl, ListState& s) {
     std::lock_guard<std::mutex> lock(g_resMutex);
     if (!g_up.active || !g_up.tonemapDone || g_up.sharpenDone || !g_y.srv.handle) return false;
+    g_up.gameSharp = ViewResource(s.rtvs[0]);
     if (kSharpenOptional && !g_set.sharpen) return false;
-    if (!RedrawAtOutputSize(cl, s, 0, g_y, g_z, "sharpened", true)) return false;
+    if (!RedrawAtOutputSize(cl, s, 0, g_y, g_z, "sharpened", true)) {
+        // Sharpening is optional. The full-resolution tonemapped Y is valid.
+        return false;
+    }
     g_up.sharpenDone = true;
     g_up.final = &g_z;
     return false;  // the game's draw runs, at output size
@@ -2079,7 +2208,19 @@ pipeline BlitPipeline(device* dev, format fmt) {
     return p;
 }
 
-bool OnCopy(command_list* cl, ListState& s) {
+uint64_t g_outputCopies = 0;
+void CompleteOutput() {
+    std::lock_guard<std::mutex> status(g_statusMutex);
+    ++g_outputCopies;
+    if (g_up.pendingMode != g_mode || !g_lastError.empty() || g_outputCopies % 1800 == 0)
+        Log("Output blit recorded: %s (%llu frames)",g_up.pendingMode.c_str(),g_outputCopies);
+    g_mode = g_up.pendingMode;
+    g_lastError.clear();
+    g_lastRun = g_frame + 1;
+    g_up.active = false;
+}
+
+bool OnCopy(command_list* cl, ListState& s, bool original = true) {
     std::lock_guard<std::mutex> lock(g_resMutex);
     if (!g_up.active || !g_up.tonemapDone || !g_up.final || !g_up.final->srv.handle) return false;
     Texture& src = *g_up.final;
@@ -2088,13 +2229,14 @@ bool OnCopy(command_list* cl, ListState& s) {
     if (!target.handle) return false;
     const resource_desc td = dev->get_resource_desc(target);
     const pipeline blit = BlitPipeline(dev, td.texture.format);
-    if (td.texture.width < src.w || td.texture.height < src.h || td.texture.samples > 1 || !blit.handle) {
+    if (td.texture.width != src.w || td.texture.height != src.h || td.texture.samples > 1 || !blit.handle) {
+        g_up.active = false;
         Fail("output target " + std::to_string(td.texture.width) + "x" + std::to_string(td.texture.height) + " format " +
              std::to_string(static_cast<unsigned>(td.texture.format)) + " doesn't take the " + std::to_string(src.w) +
              "x" + std::to_string(src.h) + " image: game's upscaling used");
         return false;
     }
-    cl->draw(3, 1, 0, 0);  // the game's pass (output-size depth)
+    if (original) cl->draw(3, 1, 0, 0);  // the game's pass (output-size depth)
     Transition(cl, src, resource_usage::shader_resource);
     cl->bind_pipeline(pipeline_stage::all_graphics, blit);
     const dynamic_state topoState = dynamic_state::primitive_topology;
@@ -2109,7 +2251,7 @@ bool OnCopy(command_list* cl, ListState& s) {
     cl->draw(3, 1, 0, 0);
     Restore(cl, s);
     RestoreTargets(cl, s);
-    g_up.active = false;
+    CompleteOutput();
     return true;
 }
 
@@ -2178,7 +2320,7 @@ bool OnFinalCompute(command_list* cl, ListState& s) {
     Restore(cl, s);
     RestoreTargets(cl, s);
     s.redirected = false;  // everything is the game's again
-    g_up.active = false;
+    CompleteOutput();
     s.snapTex = target, s.snapState = resource_usage::unordered_access;  // the scene before the HUD
     return true;
 }
@@ -2341,8 +2483,10 @@ std::wstring DataDir() { return ExeDir() + L"reframework\\data\\"; }
 float WantedScale() { return g_set.enabled && g_set.mode > 0 ? kModes[g_set.mode].scale : 0; }
 
 float g_writtenScale = -1;
+std::mutex g_scriptMutex;
 
 void WriteWantedScale() {
+    std::lock_guard<std::mutex> lock(g_scriptMutex);
     const float want = WantedScale();
     if (want == g_writtenScale) return;
     CreateDirectoryW((ExeDir() + L"reframework").c_str(), nullptr);
@@ -2378,6 +2522,7 @@ bool ScriptStatus(float* scale) {
 // Full-resolution ray traced reflections, set by the REFramework script (RE3DLSS.lua): the wanted
 // SpecularResolution (0 = full, -1 = the game's) in reframework/data/RE3DLSS_rt.txt.
 void WriteWantedRt() {
+    std::lock_guard<std::mutex> lock(g_scriptMutex);
     static int written = -2;
     const int want = g_set.fullResReflections ? 0 : -1;
     if (want == written) return;
@@ -2408,11 +2553,12 @@ bool g_samplerStatsLogged = false;
 
 }  // namespace
 
-bool UpscalerOnDispatch(command_list* cl) {
+bool UpscalerOnDispatch(command_list* cl, uint32_t x, uint32_t y, uint32_t z) {
     ListState* s = State(cl);
     if (!s) return false;
     RunPending(cl, *s, false);
     const uint32_t id = PipelinePs(s->pipe);
+    if (RayPass(cl,*s,id,x,y,z)) return true;
     if (RtOnDispatch(cl, *s, id)) return true;  // a skipped ray tracing denoise pass
     if (id != kFinalCs) return false;
     if (g_set.enabled && OnFinalCompute(cl, *s)) return true;
@@ -2429,12 +2575,130 @@ void EndRedirect(command_list* cl, ListState& s) {
     RestoreTargets(cl, s);
 }
 
+// Some builds use another CopyImageWithDepth permutation. Identify the
+// stretch by its actual scene inputs, never by resolution alone.
+static bool SceneStretch(command_list* cl, ListState& s, uint32_t id) {
+    if (s.rtvCount != 1) return false;
+    std::lock_guard<std::mutex> lock(g_resMutex);
+    if (!g_up.active || !g_up.tonemapDone || !g_up.final) return false;
+    const resource dst = ViewResource(s.rtvs[0]);
+    if (!dst.handle) return false;
+    device* dev = cl->get_device();
+    const auto d = dev->get_resource_desc(dst);
+    if (d.texture.width != g_up.final->w || d.texture.height != g_up.final->h) return false;
+    bool match = false;
+    for (unsigned i = 0; i < 4; ++i) {
+        const resource r = PixelSrv(dev, s.graphics, i);
+        if (r.handle && (r == g_up.gameTone || r == g_up.gameSharp ||
+            (s.dsv.handle && (r == g_up.taaOut || (i == 0 && r == g_up.gameDepth))))) match = true;
+    }
+    static unsigned traces = 0;
+    if (traces++ < 12) Log("Stretch candidate ps%08x %ux%u depth=%d match=%d", id,
+        d.texture.width, d.texture.height, int(s.dsv.handle != 0), int(match));
+    return match;
+}
+
+// With the HUD hidden there may be no geometry between the game's stretch
+// and its display transform. Feed the latter directly, retaining its HDR/SDR
+// conversion. Only use the previously identified scene input, never a new
+// menu texture. BeforeHud already completes frames containing HUD geometry.
+static uint64_t directOutputs = 0;
+static bool DrawSceneOutput(command_list* cl, ListState& s) {
+    if (!g_up.active || !g_up.tonemapDone || !g_up.final || !g_up.final->srv.handle ||
+        s.rtvCount != 1 || s.hudPending) return false;
+    device* dev = cl->get_device();
+    Slot slot{};
+    if (!PixelSrvSlot(dev, s.graphics, 0, &slot)) return false;
+    const resource scene = ViewResource(slot.view);
+    const resource dst = ViewResource(s.rtvs[0]);
+    if (!scene.handle || !dst.handle || scene.handle != g_hudTexSeen.load()) return false;
+    Texture& src = *g_up.final;
+    const auto d = dev->get_resource_desc(dst);
+    if (d.texture.width != src.w || d.texture.height != src.h || dst == src.res) return false;
+
+    Transition(cl, src, resource_usage::shader_resource);
+    NotePatch(slot, g_frame);
+    descriptor_table_update u{};
+    u.table = slot.table;
+    u.binding = slot.binding;
+    u.type = slot.type;
+    u.count = 1;
+    u.descriptors = &src.srv;
+    dev->update_descriptor_tables(1, &u);
+    cl->draw(3, 1, 0, 0);
+    if (++directOutputs == 1 || directOutputs % 600 == 0)
+        Log("Direct display draw: %ux%u (%llu frames)", src.w, src.h, directOutputs);
+    CompleteOutput();
+    return true;
+}
+
+static void BeforeHud(command_list* cl, ListState& s) {
+    // Fallback for an unknown stretch: inject before the first HUD draw
+    // only into the scene texture positively identified by the output pass.
+    const auto hud = g_hudTexSeen.load();
+    if (g_set.enabled && hud && s.rtvCount == 1 && ViewResource(s.rtvs[0]).handle == hud)
+        OnCopy(cl, s, false);
+    SnapshotBeforeHud(cl, s);
+}
+
 void UpscalerBeforeDraw(command_list* cl) {
     if (ListState* s = State(cl)) {
         RunPending(cl, *s, false);
         EndRedirect(cl, *s);
-        SnapshotBeforeHud(cl, *s);
+        BeforeHud(cl, *s);
     }
+}
+
+static void FinishRender(device* dev, uint32_t width, uint32_t height);
+
+static void PollUpscalerToggle() {
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    const bool down = pid == GetCurrentProcessId() && (GetAsyncKeyState(kToggleHotkey) & 0x8000);
+    if (down && !g_keyWasDown) {
+        g_set.enabled = !g_set.enabled;
+        SaveSettings();
+        Log("Upscaling %s (F9)", g_set.enabled ? "on" : "off");
+    }
+    g_keyWasDown = down;
+    g_wasEnabled = g_set.enabled;
+    WriteWantedScale();
+}
+
+
+// On Proton the active swapchain can be different from the one seen at creation.
+// The last fullscreen draw writes the actual display-sized back buffer. The
+// stretch pass also exposes the output size before the HUD, even at 50% scale.
+static void ObserveOutput(command_list* cl, const ListState& s, bool finalDraw) {
+    if (g_presentCount.load() || !s.rtvCount) return;
+    if (finalDraw) PollUpscalerToggle();
+    device* dev = cl->get_device();
+    uint32_t w = 0, h = 0;
+    const resource target = ViewResource(s.rtvs[0]);
+    if (target.handle) {
+        const auto d = dev->get_resource_desc(target);
+        w = d.texture.width;
+        h = d.texture.height;
+    } else if (s.hasVp && s.vp.width > 0 && s.vp.height > 0) {
+        w = static_cast<uint32_t>(s.vp.width);
+        h = static_cast<uint32_t>(s.vp.height);
+    }
+    if (w < 320 || h < 180) return;
+    {
+        std::lock_guard<std::mutex> lock(g_resMutex);
+        if (w != g_outW || h != g_outH) {
+            Log("Display size from RE3 %s: %ux%u (no Present callback)",finalDraw ? "output" : "stretch",w,h);
+            g_outW = w;
+            g_outH = h;
+        }
+        // Age GPU resources only once for each completed render. Menus and
+        // multiple output draws must not advance the retirement queue.
+        static uint64_t finished = 0;
+        if (!finalDraw || finished == g_replaced) return;
+        finished = g_replaced;
+    }
+    FinishRender(dev,w,h);
 }
 
 bool UpscalerOnDraw(command_list* cl, uint32_t vertices, uint32_t instances) {
@@ -2443,7 +2707,7 @@ bool UpscalerOnDraw(command_list* cl, uint32_t vertices, uint32_t instances) {
     RunPending(cl, *s, false);
     EndRedirect(cl, *s);
     if (vertices != 3 || instances != 1) {
-        SnapshotBeforeHud(cl, *s);
+        BeforeHud(cl, *s);
         return false;
     }
     const uint32_t id = PipelinePs(s->pipe);
@@ -2452,7 +2716,21 @@ bool UpscalerOnDraw(command_list* cl, uint32_t vertices, uint32_t instances) {
         GiveFrameGen(cl, *s);
         return replaced;
     }
-    if (id == kOutputPs) NoteOutputPass(cl, *s, vertices, instances);
+    if (id == kOutputPs) {
+        bool drawn = false;
+        {
+            std::lock_guard<std::mutex> lock(g_resMutex);
+            drawn = g_set.enabled && DrawSceneOutput(cl, *s);
+            if (g_up.active) {
+                Fail(g_up.tonemapDone ? "Output blit missed: game's upscaling used" :
+                                       "Tonemap pass missed: game's upscaling used");
+                g_up.active = false;
+            }
+        }
+        if (!drawn) NoteOutputPass(cl, *s, vertices, instances);
+        ObserveOutput(cl,*s,true);
+        return drawn;
+    } else if (id == kCopyPs) ObserveOutput(cl,*s,false);
     if (!g_set.enabled) return false;
     switch (id) {
         case kBloomPs: OnBloom(cl, *s); return false;
@@ -2460,12 +2738,20 @@ bool UpscalerOnDraw(command_list* cl, uint32_t vertices, uint32_t instances) {
         case kTonemapPs2: return OnTonemap(cl, *s);
         case kSharpenPs: return OnSharpen(cl, *s);
         case kCopyPs: return OnCopy(cl, *s);
-        default: return false;
+        case kOutputPs: return false;
+        default: return SceneStretch(cl, *s, id) && OnCopy(cl, *s);
     }
 }
 
 void UpscalerPresent(swapchain* sc) {
-    UpdateMipBias(sc->get_device());
+    ++g_presentCount;
+    PollUpscalerToggle();
+    const auto bd = sc->get_device()->get_resource_desc(sc->get_current_back_buffer());
+    FinishRender(sc->get_device(),bd.texture.width,bd.texture.height);
+}
+
+static void FinishRender(device* dev, uint32_t width, uint32_t height) {
+    UpdateMipBias(dev);
     WriteWantedRt();
     dlss::EndFrame();
     fsr::EndFrame();
@@ -2476,8 +2762,7 @@ void UpscalerPresent(swapchain* sc) {
     {
         std::lock_guard<std::mutex> lock(g_resMutex);
         ++g_frame;
-        const resource_desc bd = sc->get_device()->get_resource_desc(sc->get_current_back_buffer());
-        g_outW = bd.texture.width, g_outH = bd.texture.height;
+        g_outW = width, g_outH = height;
         for (size_t i = 0; i < g_old.size();) {
             if (g_frame - g_old[i].frame < 8 || !g_dev) {
                 ++i;
@@ -2492,18 +2777,6 @@ void UpscalerPresent(swapchain* sc) {
         const bool upscaling = g_set.enabled && g_up.lastFrame != UINT64_MAX && g_up.lastFrame + 2 >= g_frame;
         if (!upscaling && !g_patches.empty() && g_dev) UnpatchAll(g_dev);
     }
-    HWND fg = GetForegroundWindow();
-    DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
-    const bool down = pid == GetCurrentProcessId() && (GetAsyncKeyState(kToggleHotkey) & 0x8000);
-    if (down && !g_keyWasDown) {
-        g_set.enabled = !g_set.enabled;
-        SaveSettings();
-        Log("Upscaling %s (F9)", g_set.enabled ? "on" : "off");
-    }
-    g_keyWasDown = down;
-    g_wasEnabled = g_set.enabled;
-    WriteWantedScale();
     if (!g_samplerStatsLogged && g_frame > 600) {
         g_samplerStatsLogged = true;
         Log("samplers: %u material ones biased by %.2f, %u others", g_samplersBiased.load(), g_mipBias.load(), g_samplersOther.load());
@@ -2559,9 +2832,12 @@ std::string UpscalerHeadline(bool* warn) {
         std::lock_guard<std::mutex> lock(g_resMutex);
         frame = g_frame, lastRun = g_lastRun;
     }
+    if (!err.empty()) {
+        *warn = true;
+        return "Upscaling: " + err;
+    }
     if (lastRun && frame < lastRun + 30) return "Upscaling: " + mode;
     *warn = true;
-    if (!err.empty()) return "Upscaling not running: " + err;
     return "Upscaling waits for the game's TAA: keep Anti-Aliasing on TAA (menus don't use it)";
 }
 
@@ -2631,8 +2907,59 @@ void UpscalerOverlay() {
         if (ImGui::SliderFloat("Sharpening", &g_set.sharpness, 0.0f, 1.0f, g_set.sharpness < 0.005f ? "Off" : "%.2f"))
             changed = true;
         Help("Extra sharpening of the upscaled image (AMD's RCAS, contrast-adaptive: crisper edges without "
-             "halos). 0 = off. For DLSS and Ray Reconstruction it runs after them; for FSR it's FSR's own.");
+             "halos). Runs at output resolution after FSR or DLSS. 0 = off.");
         ImGui::SeparatorText("Ray tracing");
+        ImGui::BeginDisabled(ResolvedTech() != Tech::Fsr);
+        auto rayOption = [&](const char* name, bool& value) {
+            bool next = value;
+            if (!ImGui::Checkbox(name, &next)) return;
+            std::scoped_lock lock(g_resMutex, g_rtMutex);
+            value = next;
+            changed = true;
+            rayResetPending = true;
+            g_set.rayDebug = 0;
+            Log("Redstone %s: %s", name, next ? "on" : "off");
+        };
+        rayOption("FSR Ray Regeneration (experimental)", g_set.redstone);
+        Help("AMD Redstone for GI and reflections. Requires FSR, in-game ray tracing, a supported Radeon and "
+             "amd_fidelityfx_denoiser_dx12.dll. Motion is estimated from the camera.");
+        ImGui::EndDisabled();
+        if (g_set.redstone && ResolvedTech() == Tech::Fsr) {
+            rayOption("Fast Ray Regeneration", g_set.fastRays);
+            Help("Half width and height for the AMD denoisers. May soften fine reflections. Disable for full detail.");
+            rayOption("Diffuse GI stabilization", g_set.rayGI);
+            Help("Filters residual noise in the game's indirect lighting. May soften detail during motion.");
+            if (g_set.rayGI) {
+                changed |= ImGui::SliderFloat("GI stability", &g_set.giStability, 0.f, 1.f, "%.2f");
+                Help("Higher values favor temporal stability. Lower this if moving surfaces leave trails.");
+                changed |= ImGui::SliderFloat("GI smoothing", &g_set.giSmoothing, 0.f, 0.9f, "%.2f");
+                Help("Blends motion-compensated lighting history after AMD denoising. Zero disables extra smoothing. "
+                     "Reduce it if moving objects leave trails.");
+                changed |= ImGui::SliderFloat("GI spatial smoothing", &g_set.giSpatial, 0.f, 1.f, "%.2f");
+                Help("Softens patches of indirect light on similar surfaces before temporal smoothing. Zero disables it.");
+            }
+            rayOption("Reflections", g_set.raySpec);
+            static const char* views[] = {"Off", "Game left / Redstone right", "GI before", "GI after",
+                                          "GI difference x8", "Reflections before", "Reflections after", "Reflections difference x8",
+                                          "Surface normals (check inputs)"};
+            if (ImGui::Combo("Redstone debug view", &g_set.rayDebug, views, 9))
+                Log("Redstone view: %s", views[g_set.rayDebug]);
+            Help("Split compares the final scene. Signal views isolate the selected lighting before and after AMD denoising.");
+            if (g_set.rayDebug == 1)
+                ImGui::SliderFloat("Split position", &g_set.raySplit, 0.01f, 0.99f, "%.2f");
+            if (g_set.rayDebug >= 2 && g_set.rayDebug <= 7) {
+                ImGui::SliderFloat("Debug exposure (stops)", &g_set.rayDebugGain, 0.f, 12.f, "%.1f");
+                if (g_set.rayDebug < 5 ? !g_set.rayGI : !g_set.raySpec)
+                    ImGui::TextDisabled("Enable the selected signal to see its debug view.");
+            }
+            std::scoped_lock lock(g_resMutex,g_rtMutex);
+            for (auto* r : {&giRays,&rays}) {
+                if (r == &giRays ? !g_set.rayGI : !g_set.raySpec) continue;
+                const bool stale = r->last != ~0ull && g_replaced > r->last + 3 && r->status.rfind("Filtering",0)==0;
+                ImGui::TextDisabled("%s: %s (%llu frames)",r == &giRays ? "GI" : "Reflections",
+                                    stale ? "Waiting for ray tracing" : r->status.c_str(), r->dispatches);
+            }
+        }
         {
             ImGui::BeginDisabled(ResolvedTech() == Tech::Fsr);
             if (ImGui::Checkbox("Ray Reconstruction", &g_set.rr)) {
@@ -2687,6 +3014,7 @@ void UpscalerOverlay() {
         {
             std::lock_guard<std::mutex> lock(g_statusMutex);
             err = g_lastError;
+            ImGui::TextDisabled("Full-resolution output frames: %llu",g_outputCopies);
         }
         if (g_set.enabled && !err.empty()) ImGui::TextColored(kWarn, "Last problem: %s", err.c_str());
         if (g_set.rr) {
@@ -2771,11 +3099,20 @@ void UpscalerOverlay() {
         ImGui::EndTabItem();
     }
     ImGui::EndTabBar();
-    if (changed) SaveSettings();
+    if (changed) {
+        SaveSettings();
+        WriteWantedScale();
+        WriteWantedRt();
+    }
 }
 
 void UpscalerInit() {
     LoadSettings();
+    reshade::get_config_value(nullptr, RD_PRODUCT, "OutputWidth", fallbackWidth);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "OutputHeight", fallbackHeight);
+    // Publish the saved preset before Lua starts, even without a DXGI Present.
+    WriteWantedScale();
+    WriteWantedRt();
     reshade::register_event<reshade::addon_event::init_command_list>(&OnInitList);
     reshade::register_event<reshade::addon_event::destroy_command_list>(&OnDestroyList);
     reshade::register_event<reshade::addon_event::reset_command_list>(&OnResetList);

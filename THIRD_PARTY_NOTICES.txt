@@ -111,7 +111,8 @@ THE SOFTWARE.
 
 The RE3DLSS release zip redistributes AMD-signed runtime files from
 that same release, unmodified: amd_fidelityfx_loader_dx12.dll,
-amd_fidelityfx_upscaler_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll,
+amd_fidelityfx_upscaler_dx12.dll, amd_fidelityfx_framegeneration_dx12.dll
+and optionally amd_fidelityfx_denoiser_dx12.dll,
 under AMD's binary licence (RE3DLSS-licenses/AMD-FSR-LICENSE.txt in the zip). They are
 not part of the source repository.
 

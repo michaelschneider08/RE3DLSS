@@ -8,6 +8,17 @@
 
 namespace fsr {
 
+struct RayInputs {
+    ID3D12Resource *depth, *motion, *normal, *albedo, *noisy, *output;
+    unsigned w, h, frame;
+    float jx, jy, delta[3], view[16], proj[16];
+    bool reset, diffuse;
+    float stability;
+};
+void ResetRayContexts();
+bool PrepareRay(bool diffuse, unsigned w, unsigned h, std::string& status);
+bool Denoise(ID3D12GraphicsCommandList* list, const RayInputs& in, std::string& status);
+
 struct Inputs {
     ID3D12Resource* color = nullptr;     // render resolution, linear HDR, jittered
     ID3D12Resource* depth = nullptr;     // render resolution, reversed Z

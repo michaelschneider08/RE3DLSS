@@ -35,6 +35,11 @@ $shaders = @(
     "fxc /nologo /T cs_5_1 /E main /O3 /Vn kUiAlphaCs /Fh `"$obj\ui_alpha_cs.h`" `"$root\src\ui_alpha.hlsl`" >nul",
     "fxc /nologo /T cs_5_1 /E main /O3 /Vn kHudComposeCs /Fh `"$obj\hud_compose_cs.h`" `"$root\src\hud_compose.hlsl`" >nul",
     "fxc /nologo /T cs_5_1 /E main /O3 /Vn kGuideCs /Fh `"$obj\guide_cs.h`" `"$root\src\guide.hlsl`" >nul",
+    "fxc /nologo /T cs_5_1 /E main /O3 /Vn kRedstoneCs /Fh `"$obj\redstone_cs.h`" `"$root\src\redstone.hlsl`" >nul",
+    "fxc /nologo /T cs_5_1 /D GI=1 /E main /O3 /Vn kGiCs /Fh `"$obj\gi_cs.h`" `"$root\src\redstone.hlsl`" >nul",
+    "fxc /nologo /T cs_5_1 /D GI=1 /D PACK=1 /E main /O3 /Vn kPackGiCs /Fh `"$obj\pack_gi_cs.h`" `"$root\src\redstone.hlsl`" >nul",
+    "fxc /nologo /T cs_5_1 /E main /O3 /Vn kRayDebugCs /Fh `"$obj\ray_debug_cs.h`" `"$root\src\ray_debug.hlsl`" >nul",
+    "fxc /nologo /D PACK=1 /T cs_5_1 /E main /O3 /Vn kPackRayCs /Fh `"$obj\pack_ray_cs.h`" `"$root\src\redstone.hlsl`" >nul",
     "fxc /nologo /T cs_5_1 /E main /O3 /Vn kGuideViewCs /Fh `"$obj\guide_view_cs.h`" `"$root\src\guide_view.hlsl`" >nul",
     "fxc /nologo /T cs_5_1 /E main /O3 /Vn kRcasCs /Fh `"$obj\rcas_cs.h`" `"$root\src\rcas.hlsl`" >nul",
     "fxc /nologo /T cs_5_1 /E main /O3 /Vn kMvFixCs /Fh `"$obj\mvfix_cs.h`" `"$root\src\mvfix.hlsl`" >nul"
@@ -64,6 +69,7 @@ $sl = "$root\third_party\streamline\bin\x64"
 $slFiles = "sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll"
 $ffx = "$root\third_party\fidelityfx\bin"
 $ffxFiles = "amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"
+if (Test-Path "$ffx\amd_fidelityfx_denoiser_dx12.dll") { $ffxFiles += "amd_fidelityfx_denoiser_dx12.dll" }
 if ($Install -or $Package) {
     foreach ($f in @($ngx, $ngxd) + ($slFiles | ForEach-Object { "$sl\$_" }) + ($ffxFiles | ForEach-Object { "$ffx\$_" })) {
         if (-not (Test-Path $f)) { throw "$f missing (see the top of build.ps1)" }

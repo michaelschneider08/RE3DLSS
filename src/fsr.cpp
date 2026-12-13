@@ -15,6 +15,7 @@
 #include <ffx_api_loader.h>
 #include <dx12/ffx_api_dx12.h>
 #include <ffx_upscale.h>
+#include "../third_party/fidelityfx/denoisers/include/ffx_denoiser.h"
 
 #include <cstdio>
 #include <cstring>
@@ -341,8 +342,116 @@ void EndFrame() {
     }
 }
 
+namespace {
+// GI and specular can have different trace sizes and need independent histories.
+struct RayContext {
+    ffxContext ctx = nullptr;
+    unsigned w = 0, h = 0;
+    std::string failure;
+    float applied = -1;
+    void retire() {
+        if (ctx) g_retired.push_back({ctx, g_frame});
+        *this = {};
+    }
+} rayContexts[2];
+
+void RetireRay() {
+    for (auto& context : rayContexts) context.retire();
+}
+}
+
+void ResetRayContexts() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    RetireRay(); // deferred destruction, including cached initialization/dispatch failures
+}
+
+bool PrepareRay(bool diffuse, unsigned w, unsigned h, std::string& status) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto& state = rayContexts[diffuse];
+    auto& [rayContext, rayWidth, rayHeight, rayFailure, applied] = state;
+    if (!g_ready) return status = "Waiting for FSR", false;
+    if (w != rayWidth || h != rayHeight) state.retire();
+    if (!rayFailure.empty()) return status = rayFailure, false;
+    if (rayContext) return true;
+    rayWidth = w;
+    rayHeight = h;
+    uint64_t count = 0;
+    ffxQueryDescGetVersions query = {};
+    query.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+    query.createDescType = FFX_API_EFFECT_ID_DENOISER;
+    query.device = g_device;
+    query.outputCount = &count;
+    if (g_ffx.Query(nullptr, &query.header) != FFX_API_RETURN_OK || !count) {
+        rayFailure = "No Ray Regeneration provider. Check Radeon support and denoiser DLL.";
+        rd::Log("%s", rayFailure.c_str());
+        return status = rayFailure, false;
+    }
+    ffxCreateBackendDX12Desc backend = {};
+    backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+    backend.device = g_device;
+    ffxCreateContextDescDenoiser desc = {};
+    desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_DENOISER;
+    desc.header.pNext = &backend.header;
+    desc.version = FFX_DENOISER_VERSION;
+    desc.maxRenderSize = {w,h};
+    desc.signalFlags = diffuse ? FFX_DENOISER_SIGNAL_INDIRECT_DIFFUSE : FFX_DENOISER_SIGNAL_INDIRECT_SPECULAR;
+    auto rc = g_ffx.CreateContext(&rayContext, &desc.header, nullptr);
+    if (rc == FFX_API_RETURN_OK && rayContext) return true;
+    rayContext = nullptr;
+    rayFailure = "Ray Regeneration unavailable (" + Code(rc) + "). Check Radeon support and denoiser DLL.";
+    rd::Log("%s", rayFailure.c_str());
+    return status = rayFailure, false;
+}
+
+bool Denoise(ID3D12GraphicsCommandList* list, const RayInputs& in, std::string& status) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto& [rayContext, rayWidth, rayHeight, rayFailure, applied] = rayContexts[in.diffuse];
+    if (!rayContext || in.w != rayWidth || in.h != rayHeight) return false;
+    if (in.diffuse && g_ffx.Configure && applied != in.stability) {
+        ffxConfigureDescDenoiserKeyValue cfg = {};
+        cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_DENOISER_KEYVALUE;
+        cfg.key = FFX_API_CONFIGURE_DENOISER_KEY_STABILITY_BIAS;
+        cfg.count = 1;
+        cfg.data = &in.stability;
+        auto result = g_ffx.Configure(&rayContext, &cfg.header);
+        rd::Log("FSR GI stability %.2f: %s", in.stability, Code(result).c_str());
+        applied = in.stability; // avoid retrying an unsupported override every frame
+    }
+    ffxDispatchDescDenoiserIndirectSpecular spec = {};
+    spec.header.type = FFX_API_DISPATCH_DESC_TYPE_DENOISER_INDIRECT_SPECULAR;
+    ffxDispatchDescDenoiserIndirectDiffuse gi = {};
+    gi.header.type = FFX_API_DISPATCH_DESC_TYPE_DENOISER_INDIRECT_DIFFUSE;
+    auto& signal = in.diffuse ? gi.signal : spec.signal;
+    signal.input = Res(in.noisy, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    signal.output = Res(in.output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+    ffxDispatchDescDenoiser d = {};
+    d.header.type = FFX_API_DISPATCH_DESC_TYPE_DENOISER;
+    d.header.pNext = in.diffuse ? &gi.header : &spec.header;
+    d.commandList = list;
+    d.linearDepth = Res(in.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    d.motionVectors = Res(in.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    d.normals = Res(in.normal, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    (in.diffuse ? d.diffuseAlbedo : d.specularAlbedo) = Res(in.albedo, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    d.motionVectorScale = {1,1,1};
+    d.jitterOffsets = {in.jx,in.jy};
+    d.cameraPositionDelta = {in.delta[0],in.delta[1],in.delta[2]};
+    memcpy(&d.view, in.view, sizeof(d.view));
+    memcpy(&d.projection, in.proj, sizeof(d.projection));
+    d.linearDepthBounds = {0.001f, 10000.f};
+    d.renderSize = {in.w,in.h};
+    d.frameIndex = in.frame;
+    d.flags = FFX_DENOISER_DISPATCH_NON_ENCODED_ALBEDO;
+    if (in.reset) d.flags |= FFX_DENOISER_DISPATCH_RESET;
+    auto rc = g_ffx.Dispatch(&rayContext, &d.header);
+    if (rc == FFX_API_RETURN_OK) return true;
+    rayFailure = "Ray Regeneration dispatch failed: " + Code(rc);
+    rd::Log("%s", rayFailure.c_str());
+    return status = rayFailure, false;
+}
+
 void ReleaseContexts() {
     std::lock_guard<std::mutex> lock(g_mutex);
+    RetireRay();
     for (auto& [key, c] : g_contexts)
         if (c.ctx) g_retired.push_back({c.ctx, g_frame});
     g_contexts.clear();
@@ -350,6 +459,7 @@ void ReleaseContexts() {
 
 void Shutdown() {
     std::lock_guard<std::mutex> lock(g_mutex);
+    RetireRay();
     if (g_ready) {
         for (auto& [key, c] : g_contexts) Destroy(c.ctx);
         for (Retired& r : g_retired) Destroy(r.ctx);

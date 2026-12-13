@@ -1,4 +1,4 @@
-// Sharpening after DLSS: AMD FidelityFX RCAS (robust contrast-adaptive sharpening), on the HDR
+// Sharpening after FSR or DLSS: AMD FidelityFX RCAS (robust contrast-adaptive sharpening), on the HDR
 // image. Each pixel is sharpened against its four neighbours with a strength limited by their
 // local contrast, so edges get crisper without ringing. HDR values are tonemapped (c / (1 + max))
 // for the analysis and mapped back afterwards, so bright highlights don't overshoot.
@@ -13,7 +13,10 @@ cbuffer Params : register(b0) {
 Texture2D<float4> Source : register(t0);
 RWTexture2D<float4> Dest : register(u0);
 
-float3 Tonemap(float3 c) { return c / (1 + max(max(c.r, c.g), c.b)); }
+float3 Tonemap(float3 c) {
+    if (!all(isfinite(c))) return 0;
+    return c / (1 + max(max(c.r, c.g), c.b));
+}
 float3 Untonemap(float3 c) { return c / max(1e-4, 1 - max(max(c.r, c.g), c.b)); }
 
 float3 Load(int2 p) { return Tonemap(max(0, Source[clamp(p, int2(0, 0), int2(Size) - 1)].rgb)); }
@@ -36,5 +39,11 @@ void main(uint2 id : SV_DispatchThreadID) {
     const float3 lobeRgb = max(-hitMin, hitMax);
     const float lobe = max(-0.1875, min(max(lobeRgb.r, max(lobeRgb.g, lobeRgb.b)), 0)) * Sharpness;
     const float3 sharp = (lobe * (b + d + f + h) + e) / (4 * lobe + 1);
-    Dest[p] = float4(Untonemap(saturate(sharp)), src.a);
+    // Bound the inverse curve by the local peak. A saturated RCAS
+    // overshoot must never turn into a new HDR light source.
+    float3 limit = max(e,mx);
+    float peak = max(limit.x,max(limit.y,limit.z));
+    float3 bounded = max(0,sharp);
+    bounded *= min(1.0,peak/max(1e-6,max(bounded.x,max(bounded.y,bounded.z))));
+    Dest[p] = float4(Untonemap(bounded), src.a);
 }

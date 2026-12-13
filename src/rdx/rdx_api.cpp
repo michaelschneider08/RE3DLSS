@@ -707,7 +707,11 @@ void CommandList::bind_pipeline(pipeline_stage, pipeline p) {
 
 void CommandList::bind_pipeline_states(uint32_t count, const dynamic_state* states, const uint32_t* values) {
     for (uint32_t i = 0; i < count; ++i) {
-        if (states[i] == dynamic_state::primitive_topology) l_->IASetPrimitiveTopology(static_cast<D3D12_PRIMITIVE_TOPOLOGY>(values[i]));
+        if (states[i] == dynamic_state::primitive_topology) {
+            auto topology = static_cast<D3D12_PRIMITIVE_TOPOLOGY>(values[i]);
+            act.restoreTopology = act.gameTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED && act.gameTopology != topology;
+            l_->IASetPrimitiveTopology(topology);
+        }
         else if (states[i] == dynamic_state::blend_constant) {
             const uint32_t v = values[i];
             const float f[4] = {(v & 0xFF) / 255.0f, ((v >> 8) & 0xFF) / 255.0f, ((v >> 16) & 0xFF) / 255.0f, ((v >> 24) & 0xFF) / 255.0f};
@@ -825,7 +829,14 @@ void CommandList::bind_vertex_buffers(uint32_t, uint32_t, const resource*, const
 void CommandList::bind_stream_output_buffers(uint32_t, uint32_t, const resource*, const uint64_t*, const uint64_t*, const resource*,
                                              const uint64_t*) {}
 
-void CommandList::draw(uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) { l_->DrawInstanced(v, i, fv, fi); }
+void CommandList::draw(uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) {
+    l_->DrawInstanced(v, i, fv, fi);
+    // IA topology is independent of the PSO. The next game draw can be a UI strip.
+    if (act.restoreTopology) {
+        l_->IASetPrimitiveTopology(act.gameTopology);
+        act.restoreTopology = false;
+    }
+}
 void CommandList::draw_indexed(uint32_t n, uint32_t i, uint32_t fi, int32_t vo, uint32_t fin) { l_->DrawIndexedInstanced(n, i, fi, vo, fin); }
 void CommandList::dispatch(uint32_t x, uint32_t y, uint32_t z) { l_->Dispatch(x, y, z); }
 void CommandList::draw_or_dispatch_indirect(indirect_command, resource, uint64_t, uint32_t, uint32_t) {

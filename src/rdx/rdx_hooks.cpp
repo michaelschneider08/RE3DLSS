@@ -341,6 +341,12 @@ void STDMETHODCALLTYPE HkResolve(ID3D12GraphicsCommandList* l, ID3D12Resource* d
     O<decltype(&HkResolve)>(l, kListResolveSubresource)(l, dst, ds, src, ss, f);
 }
 
+void STDMETHODCALLTYPE HkTopology(ID3D12GraphicsCommandList* l, D3D12_PRIMITIVE_TOPOLOGY topology) {
+    if (GAME)
+        if (CommandList* w = L(l)) w->act.gameTopology = topology;
+    O<decltype(&HkTopology)>(l, kListIASetPrimitiveTopology)(l, topology);
+}
+
 void STDMETHODCALLTYPE HkViewports(ID3D12GraphicsCommandList* l, UINT n, const D3D12_VIEWPORT* vps) {
     const bool game = GAME;
     O<decltype(&HkViewports)>(l, kListRSSetViewports)(l, n, vps);
@@ -522,6 +528,7 @@ void HookList(void* list) {
                  {kListCopyTextureRegion, P(&HkCopyTextureRegion)},
                  {kListCopyResource, P(&HkCopyResource)},
                  {kListResolveSubresource, P(&HkResolve)},
+                 {kListIASetPrimitiveTopology, P(&HkTopology)},
                  {kListRSSetViewports, P(&HkViewports)},
                  {kListRSSetScissorRects, P(&HkScissors)},
                  {kListSetPipelineState, P(&HkSetPso)},
