@@ -12,9 +12,10 @@ struct RayInputs {
     ID3D12Resource *depth, *motion, *normal, *albedo, *noisy, *output;
     unsigned w, h, frame;
     float jx, jy, delta[3], view[16], proj[16];
-    bool reset;
+    bool reset, diffuse;
+    float stability;
 };
-bool PrepareRay(unsigned w, unsigned h, std::string& status);
+bool PrepareRay(bool diffuse, unsigned w, unsigned h, std::string& status);
 bool Denoise(ID3D12GraphicsCommandList* list, const RayInputs& in, std::string& status);
 
 struct Inputs {

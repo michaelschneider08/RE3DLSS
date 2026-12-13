@@ -1,7 +1,36 @@
 // RE3 csde6f8914 writes signed 8-bit magnitudes with a shared exponent.
 // cs4e928452 expands the compressed RGB before applying the game's BRDF.
+float3 UnpackSH(uint bits) {
+    uint3 m = uint3(bits,bits>>9,bits>>18);
+    return (m & 255u)*exp2(float(bits>>27)-23)*(1.0-2.0*float3((m>>8)&1u));
+}
+float3 DecodeOct(float2 uv) {
+    float3 n = float3(uv*2-1,0);
+    n.z = 1-abs(n.x)-abs(n.y);
+    if (n.z < 0) n.xy = (1-abs(n.yx))*float2(n.x>=0?1:-1,n.y>=0?1:-1);
+    return normalize(n);
+}
+// RE3 cs4e928452 lines 278-301: cosine-convolved first-order SH and scaled Co/Cg.
+float3 DecodeGI(float3 sh, float4 c, float3 n) {
+    float y = max(0,2*(1.0233267*dot(sh,n.xzy)+0.8862269*c.x));
+    float2 chroma = c.yz*(0.2820948*y/max(c.x+1e-6,1e-6));
+    return max(0,y+0.5*float3(chroma.x-chroma.y,chroma.y,-chroma.x-chroma.y));
+}
 #ifdef PACK
 Texture2D<float4> Result : register(t0);
+#ifdef GI
+Texture2D<uint> OriginalSH : register(t1);
+Texture2D<float4> OriginalCoCg : register(t2);
+Texture2D<float4> Normals : register(t3);
+RWTexture2D<float4> PackedCoCg : register(u1);
+uint PackSH(float3 v) {
+    float3 a = abs(v);
+    uint e = (uint)clamp(ceil(log2(max(1e-8,max(a.x,max(a.y,a.z)))))+15,0,31);
+    uint3 m = (uint3)min(round(a*exp2(23.0-e)),255.0);
+    m |= uint3(v.x<0?256:0,v.y<0?256:0,v.z<0?256:0);
+    return m.x | (m.y<<9) | (m.z<<18) | (e<<27);
+}
+#endif
 RWTexture2D<uint> Packed : register(u0);
 [numthreads(8,8,1)]
 void main(uint2 p : SV_DispatchThreadID) {
@@ -11,9 +40,24 @@ void main(uint2 p : SV_DispatchThreadID) {
     float3 rgb = clamp(Result[p].rgb, 0, 65504);
     float peak = max(rgb.r,max(rgb.g,rgb.b));
     rgb /= 1 + peak;
+#ifdef GI
+    float4 c = OriginalCoCg[p];
+    float3 sh = UnpackSH(OriginalSH[p]);
+    float3 n = DecodeOct(Normals[p].xy);
+    float y = dot(rgb,float3(0.25,0.5,0.25));
+    float oldY = 2*(1.0233267*dot(sh,n.xzy)+0.8862269*c.x);
+    // Preserve the directional lobe where well conditioned. Rebuild DC at dark edges.
+    float scale = oldY > 1e-5 ? min(4.0,y/oldY) : 0;
+    uint bits = PackSH(sh*scale);
+    float dc = max(0,(0.5*y-1.0233267*dot(UnpackSH(bits),n.xzy))/0.8862269);
+    float2 coCg = float2(rgb.r-rgb.b,2*(rgb.g-y))*(dc+1e-6)/max(0.2820948*y,1e-7);
+    Packed[p] = bits;
+    PackedCoCg[p] = float4(dc,coCg,c.w);
+#else
     uint e = (uint)clamp(ceil(log2(max(peak/(1+peak),1e-8))) + 15,0,31);
     uint3 m = (uint3)min(round(rgb * exp2(23.0 - e)),255.0);
     Packed[p] = m.x | (m.y << 9) | (m.z << 18) | (e << 27);
+#endif
 }
 #else
 cbuffer Camera : register(b0) {
@@ -26,7 +70,11 @@ Texture2D<float> Depth : register(t0);
 Texture2D<float4> Base : register(t1);
 Texture2D<float4> Normal : register(t2);
 Texture2D<uint> Raw : register(t3);
+#ifdef GI
+Texture2D<float4> CoCg : register(t4);
+#else
 Texture2D<uint> Ray : register(t4);
+#endif
 RWTexture2D<float> LinearZ : register(u0);
 RWTexture2D<float4> Motion : register(u1);
 RWTexture2D<float4> Surface : register(u2);
@@ -49,20 +97,21 @@ void main(uint2 p : SV_DispatchThreadID) {
     Motion[p] = valid ? float4(clamp(oldUV-uv,-2,2),(prev.w-clipW)*Size.z,0) : 0;
     float4 nr = Normal[q], bc = Base[q];
     Surface[p] = nr;
-    float3 n = float3(nr.xy*2-1,0);
-    n.z = 1-abs(n.x)-abs(n.y);
-    if (n.z < 0) n.xy = (1-abs(n.yx))*sign(n.xy);
+    float3 n = DecodeOct(nr.xy);
+#ifdef GI
+    Albedo[p] = float4(bc.rgb*(1-(nr.w > 0.667 ? bc.a : 0)),1);
+    float3 rgb = DecodeGI(UnpackSH(Raw[p]),CoCg[p],n);
+    // The game's filtered diffuse history has no independent hit distance.
+    float distanceHit = 65504.0;
+#else
     float nv = saturate(dot(normalize(n),normalize(Eye.xyz-world.xyz*clipW)));
     float3 f0 = max(0.04,bc.rgb*(nr.w > 0.667 ? bc.a : 0));
     float4 r = nr.z*float4(-1,-0.0275,-0.572,0.022)+float4(1,0.0425,1.04,-0.04);
     float2 ab = float2(-1.04,1.04)*(min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y)+r.zw;
     Albedo[p] = float4(saturate(f0*ab.x+ab.y),1);
-    uint bits = Raw[p];
-    uint3 m = uint3(bits,bits>>9,bits>>18);
-    float3 rgb = (m & 255u)*exp2(float(bits>>27)-23);
-    rgb *= 1.0 - 2.0*float3((m>>8)&1u);
-    rgb = max(rgb,0);
+    float3 rgb = max(UnpackSH(Raw[p]),0);
     float distanceHit = f16tof32(Ray[p]>>16);
+#endif
     Noisy[p] = float4(min(rgb/max(1-max(rgb.x,max(rgb.y,rgb.z)),0.0001),65504),
                       min(abs(distanceHit),65504));
 }

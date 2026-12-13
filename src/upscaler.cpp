@@ -63,6 +63,9 @@
 #include "blit_vs.h"
 #include "redstone_cs.h"
 #include "pack_ray_cs.h"
+#include "gi_cs.h"
+#include "pack_gi_cs.h"
+#include "ray_debug_cs.h"
 #include "guide_cs.h"       // kGuideCs: guide.hlsl (Ray Reconstruction guides from the G-buffer)
 #include "guide_view_cs.h"  // kGuideViewCs: guide_view.hlsl (guide debug view)
 #include "rcas_cs.h"        // kRcasCs: rcas.hlsl (sharpening after DLSS)
@@ -130,7 +133,9 @@ struct Settings {
     // but noisy at the game's own (sparse half-size rays): 3 Auto (default since 2026-11-19, ini key
     // RrDenoiser so everyone moves to it once) picks 1 when the game traces at the render size, else 0.
     // guideView: debug view of one guide (not saved).
-    bool redstone = false;
+    bool redstone = false, rayGI = true, raySpec = true;
+    float giStability = 0.75f;
+    int rayDebug = 0;  // session only
     bool rr = false;
     int rrPreset = 0;
     int rrDenoise = 3;
@@ -171,6 +176,9 @@ void LoadSettings() {
     if (g_set.mode < 0 || g_set.mode >= kModeCount) g_set.mode = 0;
     reshade::get_config_value(nullptr, RD_PRODUCT, "RayReconstruction", g_set.rr);
     reshade::get_config_value(nullptr, RD_PRODUCT, "FSRRayRegeneration", g_set.redstone);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FSRRayGI", g_set.rayGI);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FSRGIStability", g_set.giStability);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FSRRayReflections", g_set.raySpec);
     reshade::get_config_value(nullptr, RD_PRODUCT, "RrModel", g_set.rrPreset);
     if (g_set.rrPreset != 0 && (g_set.rrPreset < 4 || g_set.rrPreset > 6)) g_set.rrPreset = 0;
     reshade::get_config_value(nullptr, RD_PRODUCT, "RrDenoiser", g_set.rrDenoise);
@@ -195,6 +203,9 @@ void SaveSettings() {
     reshade::set_config_value(nullptr, RD_PRODUCT, "Mode", g_set.mode);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RayReconstruction", g_set.rr);
     reshade::set_config_value(nullptr, RD_PRODUCT, "FSRRayRegeneration", g_set.redstone);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "FSRRayGI", g_set.rayGI);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "FSRGIStability", g_set.giStability);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "FSRRayReflections", g_set.raySpec);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RrModel", g_set.rrPreset);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RrDenoiser", g_set.rrDenoise);
     reshade::set_config_value(nullptr, RD_PRODUCT, "MotionFix", g_set.mvFix);
@@ -1898,6 +1909,10 @@ bool OnTaa(command_list* cl, ListState& s) {
         in.sharpness = g_set.sharpness;
         in.reset = reset;
         ok = fsr::Evaluate(list, in, err);
+        if (ok && g_set.redstone && g_set.rayDebug >= 2) {
+            std::lock_guard<std::mutex> rt(g_rtMutex);
+            ShowRayDebug(cl, g_x, g_set.rayDebug);
+        }
     }
     if (!ok) {
         Restore(cl, s);
@@ -2645,12 +2660,28 @@ void UpscalerOverlay() {
         ImGui::SeparatorText("Ray tracing");
         ImGui::BeginDisabled(ResolvedTech() != Tech::Fsr);
         changed |= ImGui::Checkbox("FSR Ray Regeneration (experimental)", &g_set.redstone);
-        Help("AMD Redstone for reflections. Requires FSR, in-game ray tracing, a supported Radeon and "
+        Help("AMD Redstone for GI and reflections. Requires FSR, in-game ray tracing, a supported Radeon and "
              "amd_fidelityfx_denoiser_dx12.dll. Motion is estimated from the camera.");
         ImGui::EndDisabled();
         if (g_set.redstone && ResolvedTech() == Tech::Fsr) {
-            std::lock_guard<std::mutex> lock(g_rtMutex);
-            ImGui::TextDisabled("%s", rays.status.c_str());
+            changed |= ImGui::Checkbox("Diffuse GI stabilization", &g_set.rayGI);
+            Help("Filters residual noise in the game's indirect lighting. May soften detail during motion.");
+            if (g_set.rayGI) {
+                changed |= ImGui::SliderFloat("GI stability", &g_set.giStability, 0.f, 1.f, "%.2f");
+                Help("Higher values favor temporal stability. Lower this if moving surfaces leave trails.");
+            }
+            changed |= ImGui::Checkbox("Reflections", &g_set.raySpec);
+            static const char* views[] = {"Off", "Game left / Redstone right", "GI before", "GI after",
+                                          "GI difference x8", "Reflections before", "Reflections after", "Reflections difference x8"};
+            ImGui::Combo("Redstone debug view", &g_set.rayDebug, views, 8);
+            Help("Split compares the final scene. Signal views isolate the selected lighting before and after AMD denoising.");
+            std::scoped_lock lock(g_resMutex,g_rtMutex);
+            for (auto* r : {&giRays,&rays}) {
+                if (r == &giRays ? !g_set.rayGI : !g_set.raySpec) continue;
+                const bool stale = r->last != ~0ull && g_frame > r->last + 3 && r->status.rfind("Filtering",0)==0;
+                ImGui::TextDisabled("%s: %s",r == &giRays ? "GI" : "Reflections",
+                                    stale ? "Waiting for ray tracing" : r->status.c_str());
+            }
         }
         {
             ImGui::BeginDisabled(ResolvedTech() == Tech::Fsr);

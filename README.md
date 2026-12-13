@@ -15,7 +15,7 @@ with it.
 
 ## Experimental AMD FSR Ray Regeneration (Redstone)
 
-This branch adds an opt-in reflection denoiser. Build the plugin from this branch.
+This branch adds opt-in diffuse GI and reflection denoising. Build the plugin from this branch.
 The upstream release DLL does not include this feature.
 
 1. Use a supported Radeon RX 9000 series GPU and driver. Copy
@@ -25,22 +25,24 @@ The upstream release DLL does not include this feature.
 2. Enable TAA and ray tracing in RE3. Choose FSR in RE3DLSS, then enable
    **FSR Ray Regeneration (experimental)** under Ray tracing. The saved setting
    is `FSRRayRegeneration`, off by default.
-3. In gameplay, check for “Filtering reflections at” and the traced dimensions.
-   A missing provider, incompatible inputs or dispatch error leaves the game's
-   filtered reflections intact. Restart after installing a missing DLL.
+3. Under the master toggle, select **Diffuse GI stabilization** and/or
+   **Reflections**. Both default on when the master is enabled. Each reports its own
+   filtering resolution. Missing inputs or unsupported contexts leave that signal alone.
+4. For flickering indirect light, start with **GI stability** at 0.75. Increase for
+   steadier lighting or decrease if you see trailing. Turn off Reflections to isolate GI.
+5. **Redstone debug view** can split the scene (game left, Redstone right), show
+   either lighting signal before and after AMD filtering, or amplify its absolute
+   difference by 8. The difference shows changes, not a quality score. The selected
+   signal must be enabled and running. Debug views reset when the game restarts.
 
-The plugin snapshots raw specular radiance and hit distance after shading, runs
-AMD's indirect specular denoiser at the traced resolution, then substitutes its
-output for the reflection input during RT composition. It restores game history
-afterward. The original filtering passes still cost GPU time. Diffuse GI uses
-the game’s denoiser. Motion comes from camera reprojection, so moving objects
-may ghost. The hit distance and radiance conversion are inferred from captured
-shaders and need in-game validation.
-
-For a smoke test, compare the same glossy surface with the feature off and on,
-pan past moving objects, toggle full-resolution reflections, change resolution
-and load a save. Check the log for history resets. Repeat without the denoiser DLL
-to check fallback. Run `python tests/redstone.py` to verify the recorded bindings.
+Reflections use raw specular radiance and hit distance. GI uses RE3's filtered
+SH and CoCg as input to AMD's indirect diffuse denoiser, targeting residual noise.
+The plugin re-encodes the filtered light, retains the occlusion channel, and
+restores game history after composition. The game's own filtering still costs
+GPU time. The GI conversion is approximate. The game supplies no separate hit
+distance in these buffers, so GI uses a far-distance proxy. Camera reprojection
+does not account for independent object motion. Check for ghosting and changes
+in brightness. Run `python tests/redstone.py` for offline checks.
 
 ## What's new in 2.0
 

@@ -343,21 +343,29 @@ void EndFrame() {
 }
 
 namespace {
-ffxContext rayContext = nullptr;
-unsigned rayWidth = 0, rayHeight = 0;
-std::string rayFailure;
+// GI and specular can have different trace sizes and need independent histories.
+struct RayContext {
+    ffxContext ctx = nullptr;
+    unsigned w = 0, h = 0;
+    std::string failure;
+    float applied = -1;
+    void retire() {
+        if (ctx) g_retired.push_back({ctx, g_frame});
+        *this = {};
+    }
+} rayContexts[2];
+
 void RetireRay() {
-    if (rayContext) g_retired.push_back({rayContext, g_frame});
-    rayContext = nullptr;
-    rayWidth = rayHeight = 0;
-    rayFailure.clear();
+    for (auto& context : rayContexts) context.retire();
 }
 }
 
-bool PrepareRay(unsigned w, unsigned h, std::string& status) {
+bool PrepareRay(bool diffuse, unsigned w, unsigned h, std::string& status) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    auto& state = rayContexts[diffuse];
+    auto& [rayContext, rayWidth, rayHeight, rayFailure, applied] = state;
     if (!g_ready) return status = "Waiting for FSR", false;
-    if (w != rayWidth || h != rayHeight) RetireRay();
+    if (w != rayWidth || h != rayHeight) state.retire();
     if (!rayFailure.empty()) return status = rayFailure, false;
     if (rayContext) return true;
     rayWidth = w;
@@ -381,7 +389,7 @@ bool PrepareRay(unsigned w, unsigned h, std::string& status) {
     desc.header.pNext = &backend.header;
     desc.version = FFX_DENOISER_VERSION;
     desc.maxRenderSize = {w,h};
-    desc.signalFlags = FFX_DENOISER_SIGNAL_INDIRECT_SPECULAR;
+    desc.signalFlags = diffuse ? FFX_DENOISER_SIGNAL_INDIRECT_DIFFUSE : FFX_DENOISER_SIGNAL_INDIRECT_SPECULAR;
     auto rc = g_ffx.CreateContext(&rayContext, &desc.header, nullptr);
     if (rc == FFX_API_RETURN_OK && rayContext) return true;
     rayContext = nullptr;
@@ -392,19 +400,33 @@ bool PrepareRay(unsigned w, unsigned h, std::string& status) {
 
 bool Denoise(ID3D12GraphicsCommandList* list, const RayInputs& in, std::string& status) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    auto& [rayContext, rayWidth, rayHeight, rayFailure, applied] = rayContexts[in.diffuse];
     if (!rayContext || in.w != rayWidth || in.h != rayHeight) return false;
+    if (in.diffuse && g_ffx.Configure && applied != in.stability) {
+        ffxConfigureDescDenoiserKeyValue cfg = {};
+        cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_DENOISER_KEYVALUE;
+        cfg.key = FFX_API_CONFIGURE_DENOISER_KEY_STABILITY_BIAS;
+        cfg.count = 1;
+        cfg.data = &in.stability;
+        auto result = g_ffx.Configure(&rayContext, &cfg.header);
+        rd::Log("FSR GI stability %.2f: %s", in.stability, Code(result).c_str());
+        applied = in.stability; // avoid retrying an unsupported override every frame
+    }
     ffxDispatchDescDenoiserIndirectSpecular spec = {};
     spec.header.type = FFX_API_DISPATCH_DESC_TYPE_DENOISER_INDIRECT_SPECULAR;
-    spec.signal.input = Res(in.noisy, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-    spec.signal.output = Res(in.output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+    ffxDispatchDescDenoiserIndirectDiffuse gi = {};
+    gi.header.type = FFX_API_DISPATCH_DESC_TYPE_DENOISER_INDIRECT_DIFFUSE;
+    auto& signal = in.diffuse ? gi.signal : spec.signal;
+    signal.input = Res(in.noisy, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    signal.output = Res(in.output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
     ffxDispatchDescDenoiser d = {};
     d.header.type = FFX_API_DISPATCH_DESC_TYPE_DENOISER;
-    d.header.pNext = &spec.header;
+    d.header.pNext = in.diffuse ? &gi.header : &spec.header;
     d.commandList = list;
     d.linearDepth = Res(in.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
     d.motionVectors = Res(in.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
     d.normals = Res(in.normal, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-    d.specularAlbedo = Res(in.albedo, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    (in.diffuse ? d.diffuseAlbedo : d.specularAlbedo) = Res(in.albedo, FFX_API_RESOURCE_STATE_COMPUTE_READ);
     d.motionVectorScale = {1,1,1};
     d.jitterOffsets = {in.jx,in.jy};
     d.cameraPositionDelta = {in.delta[0],in.delta[1],in.delta[2]};
