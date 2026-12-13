@@ -135,6 +135,7 @@ struct Settings {
     // guideView: debug view of one guide (not saved).
     bool redstone = false, rayGI = true, raySpec = true;
     float giStability = 0.75f;
+    float rayDebugGain = 4.f;  // stops, diagnostic display only
     int rayDebug = 0;  // session only
     bool rr = false;
     int rrPreset = 0;
@@ -1948,7 +1949,12 @@ bool OnTaa(command_list* cl, ListState& s) {
     }
 
     std::lock_guard<std::mutex> slock(g_statusMutex);
-    if (!g_replaced++ || !g_lastError.empty() || mode != g_mode)
+    // Advance only after the debug pass has consumed this render's lighting.
+    ++g_replaced;
+    if (g_replaced == 120 || g_replaced % 1800 == 0)
+        Log("Upscaler: %llu rendered, %llu presents, GI %llu, specular %llu",
+            g_replaced, g_frame, giRays.dispatches, rays.dispatches);
+    if (g_replaced == 1 || !g_lastError.empty() || mode != g_mode)
         Log("Upscaler running: %s, jitter %.3f %.3f px%s", mode.c_str(), jitterX, jitterY, reset ? ", reset" : "");
     g_mode = mode;
     g_lastError.clear();
@@ -2672,15 +2678,22 @@ void UpscalerOverlay() {
             }
             changed |= ImGui::Checkbox("Reflections", &g_set.raySpec);
             static const char* views[] = {"Off", "Game left / Redstone right", "GI before", "GI after",
-                                          "GI difference x8", "Reflections before", "Reflections after", "Reflections difference x8"};
-            ImGui::Combo("Redstone debug view", &g_set.rayDebug, views, 8);
+                                          "GI difference x8", "Reflections before", "Reflections after", "Reflections difference x8",
+                                          "Surface normals (check inputs)"};
+            if (ImGui::Combo("Redstone debug view", &g_set.rayDebug, views, 9))
+                Log("Redstone view: %s", views[g_set.rayDebug]);
             Help("Split compares the final scene. Signal views isolate the selected lighting before and after AMD denoising.");
+            if (g_set.rayDebug >= 2 && g_set.rayDebug <= 7) {
+                ImGui::SliderFloat("Debug exposure (stops)", &g_set.rayDebugGain, 0.f, 12.f, "%.1f");
+                if (g_set.rayDebug < 5 ? !g_set.rayGI : !g_set.raySpec)
+                    ImGui::TextDisabled("Enable the selected signal to see its debug view.");
+            }
             std::scoped_lock lock(g_resMutex,g_rtMutex);
             for (auto* r : {&giRays,&rays}) {
                 if (r == &giRays ? !g_set.rayGI : !g_set.raySpec) continue;
-                const bool stale = r->last != ~0ull && g_frame > r->last + 3 && r->status.rfind("Filtering",0)==0;
-                ImGui::TextDisabled("%s: %s",r == &giRays ? "GI" : "Reflections",
-                                    stale ? "Waiting for ray tracing" : r->status.c_str());
+                const bool stale = r->last != ~0ull && g_replaced > r->last + 3 && r->status.rfind("Filtering",0)==0;
+                ImGui::TextDisabled("%s: %s (%llu frames)",r == &giRays ? "GI" : "Reflections",
+                                    stale ? "Waiting for ray tracing" : r->status.c_str(), r->dispatches);
             }
         }
         {

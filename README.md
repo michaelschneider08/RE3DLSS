@@ -34,6 +34,11 @@ The upstream release DLL does not include this feature.
    either lighting signal before and after AMD filtering, or amplify its absolute
    difference by 8. The difference shows changes, not a quality score. The selected
    signal must be enabled and running. Debug views reset when the game restarts.
+   Each frame count should advance in gameplay. If a view looks black, select
+   **Surface normals (check inputs)** to check the G-buffer, then adjust
+   **Debug exposure (stops)** on a signal view. Exposure applies only to the
+   visualization. The log records dispatch counts alongside rendered and presented
+   frames so dropped REFramework presentation callbacks can be diagnosed.
 
 Reflections use raw specular radiance and hit distance. GI uses RE3's filtered
 SH and CoCg as input to AMD's indirect diffuse denoiser, targeting residual noise.

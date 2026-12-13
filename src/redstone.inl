@@ -3,6 +3,9 @@ struct RayState {
     Texture raw, ray, backup, packed, result, guides[5], packedCoCg, backupCoCg;
     pipeline_layout layout[3] = {};
     pipeline pipe[3] = {};
+    // The last completed TAA replacement identifies the next RT -> TAA interval.
+    // REFramework may register Present but never deliver it under Proton.
+    uint64_t dispatches = 0;
     uint64_t captured = ~0ull, last = ~0ull;
     float eye[3] = {};
     std::string status = "Waiting for ray tracing";
@@ -70,7 +73,7 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
     constexpr auto src = resource_usage::copy_source;
     constexpr auto dst = resource_usage::copy_dest;
     auto& status = rays.status;
-    if ((!gi && rays.captured != g_frame) || rays.last == g_frame) return false;
+    if ((!gi && rays.captured != g_replaced) || rays.last == g_replaced) return false;
     rays.captured = ~0ull;
     resource target = get(kUpSignal+(gi ? 0 : 2)), depth = get(0), base = get(kUpBase), normal = get(kUpNormal);
     resource chroma = gi ? get(kUpSignal+1) : resource{0};
@@ -103,11 +106,11 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
     in.stability = std::fmin(1.f,std::fmax(0.f,g_set.giStability));
     in.w = w;
     in.h = h;
-    in.frame = static_cast<unsigned>(g_frame);
+    in.frame = static_cast<unsigned>(g_replaced);
     in.jx = JitterX(scene,w);
     in.jy = JitterY(scene,h);
     in.proj[8] = in.proj[9] = 0;
-    in.reset = rays.last == ~0ull || rays.last + 1 != g_frame || CameraCut(scene) || rays.result.w != w || rays.result.h != h;
+    in.reset = rays.last == ~0ull || rays.last + 1 != g_replaced || CameraCut(scene) || rays.result.w != w || rays.result.h != h;
     float constants[40] = {};
     memcpy(constants,scene+56,64);
     memcpy(constants+16,scene+kPrevViewProj,64);
@@ -184,15 +187,20 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
     if (gi) swaps[1] = {chroma,g_rt.states[chroma.handle],&rays.backupCoCg,&rays.packedCoCg};
     memcpy(rays.eye,constants+32,sizeof(rays.eye));
     if (in.reset) Log("FSR Ray Regeneration: filtering %s at %ux%u (history reset)", gi ? "diffuse GI" : "reflections", w, h);
-    rays.last = g_frame;
-    status = "Filtering at " + std::to_string(w) + "x" + std::to_string(h);
+    rays.last = g_replaced;
+    ++rays.dispatches;
+    if (rays.dispatches == 2 || rays.dispatches == 120 || rays.dispatches % 1800 == 0)
+        Log("Redstone %s: %llu dispatches, render %llu, present %llu, reset %d",
+            gi ? "GI" : "reflections", rays.dispatches, g_replaced, g_frame, int(in.reset));
+    if (in.reset || status.rfind("Filtering",0) != 0)
+        status = "Filtering at " + std::to_string(w) + "x" + std::to_string(h);
     return true;
 }
 
 bool RayPass(command_list* cl, const ListState& s, uint32_t id, uint32_t x, uint32_t y, uint32_t z) {
     if (!g_set.enabled || !g_set.redstone || (id != kRtShadeSpecular && id != kRtShadeDiffuse && id != kRtUpscale)) return false;
     std::lock_guard<std::mutex> resources(g_resMutex);
-    if (g_active != Tech::Fsr || !g_lastRun || g_frame > g_lastRun + 1) return false;
+    if (g_active != Tech::Fsr || !g_replaced) return false;
     std::lock_guard<std::mutex> rt(g_rtMutex);
     device* dev = cl->get_device();
     auto get = [&](unsigned reg, bool uav = false) { return ComputeView(dev,s.compute,reg,uav); };
@@ -233,7 +241,7 @@ bool RayPass(command_list* cl, const ListState& s, uint32_t id, uint32_t x, uint
         };
         capture(color,rays.raw);
         capture(direction,rays.ray);
-        rays.captured = g_frame;
+        rays.captured = g_replaced;
         return true;
     }
     RaySwap swaps[3] = {};
@@ -266,14 +274,16 @@ bool RayPass(command_list* cl, const ListState& s, uint32_t id, uint32_t x, uint
 }
 
 void ShowRayDebug(command_list* cl, Texture& output, int view) {
-    auto& signal = view < 5 ? giRays : rays;
+    // Never display a previous render's buffers, including on a failed dispatch.
+    const bool normals = view == 8;
+    auto& signal = (view < 5 || (normals && giRays.last == g_replaced)) ? giRays : rays;
     device* dev = cl->get_device();
-    if (signal.last != g_frame || !RayPipeline(dev,signal,2)) return;
+    if (signal.last != g_replaced || !RayPipeline(dev,signal,2)) return;
     auto uav = RtView(dev,output.res,output.fmt,true);
     if (!uav.handle) return;
     auto layout = signal.layout[2];
-    float params[] = {float(output.w),float(output.h),float((view-2)%3),0};
-    resource_view inputs[] = {signal.guides[4].srv,signal.result.srv};
+    float params[] = {float(output.w),float(output.h),normals ? 3.f : float((view-2)%3),g_set.rayDebugGain};
+    resource_view inputs[] = {signal.guides[normals ? 2 : 4].srv,signal.result.srv};
     constexpr auto write = resource_usage::unordered_access;
     cl->barrier(output.res,write,write);
     cl->bind_pipeline(pipeline_stage::all_compute,signal.pipe[2]);
