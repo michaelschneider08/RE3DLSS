@@ -276,10 +276,6 @@ struct __declspec(uuid("8b3e5d71-2c4a-4f09-9e6d-1a7b3c5e9f20")) ListState {
     bool hasVp = false;
     rect scissor = {};
     bool hasScissor = false;
-    // A game draw was redirected to output size (target, viewport, SceneInfo): the game's own
-    // state is put back before the next draw we don't handle, so nothing else is drawn with ours
-    // (from RE3DLSS, where an unrecognised pass after a redirect drew a zoomed-in picture).
-    bool redirected = false;
     // The picture before the HUD: a snapshot of the HUD texture to take at the next event (after
     // the pass that filled it), and the output pass to repeat after it is recorded.
     resource snapTex = {0};
@@ -2025,31 +2021,29 @@ bool OnTaa(command_list* cl, ListState& s) {
     return replaced;
 }
 
-// The bloom and tonemap passes are redirected in place: their state is changed and the game's own
-// draw then runs at output size. Drawing them a second time from here (as VillageDLSS does) loses
-// RenoDX's per-draw settings when this add-on's callbacks run before RenoDX's (RE3DLSS sorts before
-// renodx-*: washed-out image in 0.1.0). The render-size results aren't needed: the tonemap reads
-// the output-size image, and its render-size target only feeds the stretch we replace. The game's
-// state is put back at that stretch (OnFinalCompute).
+// Finish each redirected draw before the next game command. Waiting until
+// the next draw leaks the redirected bindings into intervening dispatches.
+pipeline BlitPipeline(device* dev, format fmt);
+void BlitScene(command_list* cl, ListState& s, Texture& src, pipeline blit, uint32_t w, uint32_t h);
 
 // Bloom (additive, texture coordinates): the game's draw into its TAA output goes into X.
-void OnBloom(command_list* cl, ListState& s) {
+bool OnBloom(command_list* cl, ListState& s) {
     std::lock_guard<std::mutex> lock(g_resMutex);
-    if (!g_up.active || g_up.bloomDone || !g_x.rtv.handle) return;
-    if (kBloomIntoTaaOnly && ViewResource(s.rtvs[0]) != g_up.taaOut) return;
+    if (!g_up.active || g_up.bloomDone || !g_x.rtv.handle) return false;
+    if (kBloomIntoTaaOnly && ViewResource(s.rtvs[0]) != g_up.taaOut) return false;
     Transition(cl, g_x, resource_usage::render_target);
     BindFullTarget(cl, g_x.rtv, g_x.w, g_x.h);
-    s.redirected = true;
+    cl->draw(3, 1, 0, 0);
+    RestoreTargets(cl, s);
     g_up.bloomDone = true;
+    return true;
 }
 
 // Draws the game's bound full-screen pass at output size instead of render size: pixel shader
 // register t<reg> rewritten (in its descriptor table) to src, SceneInfo replaced by a copy with
 // the output size, render target dst (created like the game's target). The game's render-size
 // draw is skipped. g_resMutex held.
-// inPlace: set everything up and return, so the game's own draw runs at output size (see above).
-bool RedrawAtOutputSize(command_list* cl, ListState& s, uint32_t reg, Texture& src, Texture& dst, const char* name,
-                        bool inPlace = false) {
+bool RedrawAtOutputSize(command_list* cl, ListState& s, uint32_t reg, Texture& src, Texture& dst, const char* name) {
     device* dev = cl->get_device();
     Slot slot;
     float scene[kSceneInfoFloats];
@@ -2080,7 +2074,11 @@ bool RedrawAtOutputSize(command_list* cl, ListState& s, uint32_t reg, Texture& s
     }
     const resource target = ViewResource(s.rtvs[0]);
     if (!target.handle) return fallback("render target missing");
-    const format fmt = dev->get_resource_desc(target).texture.format;
+    const auto td = dev->get_resource_desc(target);
+    const format fmt = td.texture.format;
+    const pipeline mirror = BlitPipeline(dev, fmt);
+    if (!mirror.handle || td.texture.samples > 1 || s.rtvCount != 1)
+        return fallback("scene mirror unavailable");
     if (!Ensure(dev, dst, src.w, src.h, fmt,
                 resource_usage::render_target | resource_usage::copy_source | resource_usage::shader_resource,
                 resource_usage::render_target, name))
@@ -2120,13 +2118,14 @@ bool RedrawAtOutputSize(command_list* cl, ListState& s, uint32_t reg, Texture& s
         cl->push_descriptors(s.graphics.roots.at(param).stages, s.graphics.layout, param, cu);
     }
     BindFullTarget(cl, dst.rtv, dst.w, dst.h);
-    if (inPlace) {  // the game's draw runs next, into dst; its state comes back before the one after
-        s.redirected = true;
-        return true;
-    }
     cl->draw(3, 1, 0, 0);
-    Restore(cl, s);  // puts the game's SceneInfo back
-    RestoreTargets(cl, s);
+    // Inventory backdrops and other game effects sample the original scene
+    // before the HUD. Populate it while it is still in RT state. Keep the
+    // full-resolution result for display, without counting this as output.
+    BlitScene(cl, s, dst, mirror, td.texture.width, td.texture.height);
+    static unsigned mirrors = 0;
+    if (++mirrors == 1 || mirrors % 3600 == 0)
+        Log("Scene mirror: %ux%u -> %ux%u", dst.w, dst.h, td.texture.width, td.texture.height);
     return true;
 }
 
@@ -2134,11 +2133,11 @@ bool RedrawAtOutputSize(command_list* cl, ListState& s, uint32_t reg, Texture& s
 bool OnTonemap(command_list* cl, ListState& s) {
     std::lock_guard<std::mutex> lock(g_resMutex);
     if (!g_up.active || g_up.tonemapDone || !g_x.srv.handle) return false;
-    if (!RedrawAtOutputSize(cl, s, kTonemapColor, g_x, g_y, "tonemapped", true)) return false;
+    if (!RedrawAtOutputSize(cl, s, kTonemapColor, g_x, g_y, "tonemapped")) return false;
     g_up.gameTone = ViewResource(s.rtvs[0]);
     g_up.tonemapDone = true;
     g_up.final = &g_y;
-    return false;  // the game's draw runs, at output size
+    return true;  // already recorded
 }
 
 // The game's sharpening (Sharpness_PS, reads t0, the game's Sharpness setting): the game's draw
@@ -2148,13 +2147,13 @@ bool OnSharpen(command_list* cl, ListState& s) {
     if (!g_up.active || !g_up.tonemapDone || g_up.sharpenDone || !g_y.srv.handle) return false;
     g_up.gameSharp = ViewResource(s.rtvs[0]);
     if (kSharpenOptional && !g_set.sharpen) return false;
-    if (!RedrawAtOutputSize(cl, s, 0, g_y, g_z, "sharpened", true)) {
+    if (!RedrawAtOutputSize(cl, s, 0, g_y, g_z, "sharpened")) {
         // Sharpening is optional. The full-resolution tonemapped Y is valid.
         return false;
     }
     g_up.sharpenDone = true;
     g_up.final = &g_z;
-    return false;  // the game's draw runs, at output size
+    return true;  // already recorded
 }
 
 // The game's stretch to output size: its draw runs (it also writes the output-size depth), then
@@ -2208,6 +2207,23 @@ pipeline BlitPipeline(device* dev, format fmt) {
     return p;
 }
 
+void BlitScene(command_list* cl, ListState& s, Texture& src, pipeline blit, uint32_t w, uint32_t h) {
+    Transition(cl, src, resource_usage::shader_resource);
+    cl->bind_pipeline(pipeline_stage::all_graphics, blit);
+    const dynamic_state topoState = dynamic_state::primitive_topology;
+    const uint32_t topo = static_cast<uint32_t>(primitive_topology::triangle_list);
+    cl->bind_pipeline_states(1, &topoState, &topo);
+    descriptor_table_update u = {};
+    u.count = 1;
+    u.type = descriptor_type::texture_shader_resource_view;
+    u.descriptors = &src.srv;
+    cl->push_descriptors(shader_stage::pixel, g_blitLayout, 0, u);
+    BindFullTarget(cl, s.rtvs[0], w, h);
+    cl->draw(3, 1, 0, 0);
+    Restore(cl, s);
+    RestoreTargets(cl, s);
+}
+
 uint64_t g_outputCopies = 0;
 void CompleteOutput() {
     std::lock_guard<std::mutex> status(g_statusMutex);
@@ -2237,20 +2253,7 @@ bool OnCopy(command_list* cl, ListState& s, bool original = true) {
         return false;
     }
     if (original) cl->draw(3, 1, 0, 0);  // the game's pass (output-size depth)
-    Transition(cl, src, resource_usage::shader_resource);
-    cl->bind_pipeline(pipeline_stage::all_graphics, blit);
-    const dynamic_state topoState = dynamic_state::primitive_topology;
-    const uint32_t topo = static_cast<uint32_t>(primitive_topology::triangle_list);
-    cl->bind_pipeline_states(1, &topoState, &topo);
-    descriptor_table_update u = {};
-    u.count = 1;
-    u.type = descriptor_type::texture_shader_resource_view;
-    u.descriptors = &src.srv;
-    cl->push_descriptors(shader_stage::pixel, g_blitLayout, 0, u);
-    BindFullTarget(cl, s.rtvs[0], src.w, src.h);
-    cl->draw(3, 1, 0, 0);
-    Restore(cl, s);
-    RestoreTargets(cl, s);
+    BlitScene(cl, s, src, blit, src.w, src.h);
     CompleteOutput();
     return true;
 }
@@ -2319,7 +2322,6 @@ bool OnFinalCompute(command_list* cl, ListState& s) {
     cl->barrier(target, resource_usage::render_target, resource_usage::unordered_access);  // as the dispatch left it
     Restore(cl, s);
     RestoreTargets(cl, s);
-    s.redirected = false;  // everything is the game's again
     CompleteOutput();
     s.snapTex = target, s.snapState = resource_usage::unordered_access;  // the scene before the HUD
     return true;
@@ -2567,14 +2569,6 @@ bool UpscalerOnDispatch(command_list* cl, uint32_t x, uint32_t y, uint32_t z) {
     return false;
 }
 
-// Puts the game's own targets, viewport and bindings back after a redirected draw.
-void EndRedirect(command_list* cl, ListState& s) {
-    if (!s.redirected) return;
-    s.redirected = false;
-    Restore(cl, s);
-    RestoreTargets(cl, s);
-}
-
 // Some builds use another CopyImageWithDepth permutation. Identify the
 // stretch by its actual scene inputs, never by resolution alone.
 static bool SceneStretch(command_list* cl, ListState& s, uint32_t id) {
@@ -2644,7 +2638,6 @@ static void BeforeHud(command_list* cl, ListState& s) {
 void UpscalerBeforeDraw(command_list* cl) {
     if (ListState* s = State(cl)) {
         RunPending(cl, *s, false);
-        EndRedirect(cl, *s);
         BeforeHud(cl, *s);
     }
 }
@@ -2705,7 +2698,6 @@ bool UpscalerOnDraw(command_list* cl, uint32_t vertices, uint32_t instances) {
     ListState* s = State(cl);
     if (!s) return false;
     RunPending(cl, *s, false);
-    EndRedirect(cl, *s);
     if (vertices != 3 || instances != 1) {
         BeforeHud(cl, *s);
         return false;
@@ -2733,7 +2725,7 @@ bool UpscalerOnDraw(command_list* cl, uint32_t vertices, uint32_t instances) {
     } else if (id == kCopyPs) ObserveOutput(cl,*s,false);
     if (!g_set.enabled) return false;
     switch (id) {
-        case kBloomPs: OnBloom(cl, *s); return false;
+        case kBloomPs: return OnBloom(cl, *s);
         case kTonemapPs: return OnTonemap(cl, *s);
         case kTonemapPs2: return OnTonemap(cl, *s);
         case kSharpenPs: return OnSharpen(cl, *s);
