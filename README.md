@@ -60,7 +60,7 @@ The DLL sends the preset to Lua at startup and on selection. Lua polls every 30
 frames. On systems without Present callbacks the plugin measures the final
 output draw for the display size. In gameplay the status should show both the
 actual input and output dimensions below 100%. At 2560×1440, Performance targets
-1280×720. Check **Status → Full-resolution output blits** while playing.
+1280×720. Check **Status → Full-resolution output frames** while playing.
 The count should advance below native resolution when RE3 records the final
 full-size draw. Native AA bypasses this draw. Choose Native or the game's own slider to restore the prior behavior.
 

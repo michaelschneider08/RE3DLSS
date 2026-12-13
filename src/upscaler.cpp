@@ -2592,6 +2592,40 @@ static bool SceneStretch(command_list* cl, ListState& s, uint32_t id) {
     return match;
 }
 
+// With the HUD hidden there may be no geometry between the game's stretch
+// and its display transform. Feed the latter directly, retaining its HDR/SDR
+// conversion. Only use the previously identified scene input, never a new
+// menu texture. BeforeHud already completes frames containing HUD geometry.
+static uint64_t directOutputs = 0;
+static bool DrawSceneOutput(command_list* cl, ListState& s) {
+    if (!g_up.active || !g_up.tonemapDone || !g_up.final || !g_up.final->srv.handle ||
+        s.rtvCount != 1 || s.hudPending) return false;
+    device* dev = cl->get_device();
+    Slot slot{};
+    if (!PixelSrvSlot(dev, s.graphics, 0, &slot)) return false;
+    const resource scene = ViewResource(slot.view);
+    const resource dst = ViewResource(s.rtvs[0]);
+    if (!scene.handle || !dst.handle || scene.handle != g_hudTexSeen.load()) return false;
+    Texture& src = *g_up.final;
+    const auto d = dev->get_resource_desc(dst);
+    if (d.texture.width != src.w || d.texture.height != src.h || dst == src.res) return false;
+
+    Transition(cl, src, resource_usage::shader_resource);
+    NotePatch(slot, g_frame);
+    descriptor_table_update u{};
+    u.table = slot.table;
+    u.binding = slot.binding;
+    u.type = slot.type;
+    u.count = 1;
+    u.descriptors = &src.srv;
+    dev->update_descriptor_tables(1, &u);
+    cl->draw(3, 1, 0, 0);
+    if (++directOutputs == 1 || directOutputs % 600 == 0)
+        Log("Direct display draw: %ux%u (%llu frames)", src.w, src.h, directOutputs);
+    CompleteOutput();
+    return true;
+}
+
 static void BeforeHud(command_list* cl, ListState& s) {
     // Fallback for an unknown stretch: inject before the first HUD draw
     // only into the scene texture positively identified by the output pass.
@@ -2677,16 +2711,19 @@ bool UpscalerOnDraw(command_list* cl, uint32_t vertices, uint32_t instances) {
         return replaced;
     }
     if (id == kOutputPs) {
+        bool drawn = false;
         {
             std::lock_guard<std::mutex> lock(g_resMutex);
+            drawn = g_set.enabled && DrawSceneOutput(cl, *s);
             if (g_up.active) {
                 Fail(g_up.tonemapDone ? "Output blit missed: game's upscaling used" :
                                        "Tonemap pass missed: game's upscaling used");
                 g_up.active = false;
             }
         }
-        NoteOutputPass(cl, *s, vertices, instances);
+        if (!drawn) NoteOutputPass(cl, *s, vertices, instances);
         ObserveOutput(cl,*s,true);
+        return drawn;
     } else if (id == kCopyPs) ObserveOutput(cl,*s,false);
     if (!g_set.enabled) return false;
     switch (id) {
@@ -2959,7 +2996,7 @@ void UpscalerOverlay() {
         {
             std::lock_guard<std::mutex> lock(g_statusMutex);
             err = g_lastError;
-            ImGui::TextDisabled("Full-resolution output blits: %llu",g_outputCopies);
+            ImGui::TextDisabled("Full-resolution output frames: %llu",g_outputCopies);
         }
         if (g_set.enabled && !err.empty()) ImGui::TextColored(kWarn, "Last problem: %s", err.c_str());
         if (g_set.rr) {
