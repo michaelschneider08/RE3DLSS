@@ -152,7 +152,7 @@ full-size draw. Native AA bypasses this draw. Choose Native or the game's own sl
   makes the game ray trace its reflections at the full render resolution instead of a reduced one:
   sharper reflections, especially with Ray Reconstruction, at a GPU cost.
 - **Sharpening** (Settings tab, off by default): extra contrast-adaptive sharpening of the upscaled
-  image (AMD's RCAS): after DLSS and Ray Reconstruction, or FSR's own for FSR.
+  image (AMD's RCAS): at output resolution after FSR, DLSS or Ray Reconstruction. The plugin disables FSR's internal sharpening while this pass runs.
 - **Ray Reconstruction** (DLSS only, off by default): with the game's ray tracing on,
   NVIDIA's DLSS Ray Reconstruction 310.9.16 replaces DLSS Super Resolution. It upscales and cleans up
   the noise in the ray-traced reflections and lighting, with guides built from the game's

@@ -1661,10 +1661,9 @@ void OnBarrier(command_list* cl, uint32_t count, const resource* res, const reso
 // exposure of their own (auto-exposure), which can pump and ghost when the lighting changes.
 // ---------------------------------------------------------------- sharpening (RCAS)
 //
-// With the Sharpening slider above 0, DLSS / Ray Reconstruction write into g_xs and AMD's RCAS
-// (rcas.hlsl) writes the sharpened image into g_x, where DLSS's output normally goes; everything
-// after it is unchanged. FSR uses its own RCAS (the same slider). g_resMutex held.
-Texture g_xs;  // DLSS's output before sharpening
+// Both upscalers write into g_xs when the output-size RCAS pass is ready.
+// Otherwise they write to g_x directly. g_resMutex held.
+Texture g_xs;
 pipeline_layout g_rcasLayout = {0};
 pipeline g_rcasPipe = {0};
 bool g_rcasFailed = false;
@@ -1691,22 +1690,25 @@ bool RcasReady(device* dev) {
     if (!dev->create_pipeline_layout(3, params, &g_rcasLayout) || !dev->create_pipeline(g_rcasLayout, 1, &sub, &g_rcasPipe)) {
         g_rcasFailed = true;
         g_rcasPipe = {0};
-        Log("couldn't create the sharpening shader: DLSS isn't sharpened");
+        Log("couldn't create the sharpening shader: output sharpening unavailable");
         return false;
     }
     Log("sharpening shader (RCAS) created");
     return true;
 }
 
-// g_xs (DLSS's output) -> g_x, sharpened.
-void Sharpen(command_list* cl, device* dev) {
+// g_xs (upscaler output) -> g_x, sharpened.
+bool PrepareSharpen(device* dev) {
     if (g_xUavOf != g_x.res.handle) {
         if (g_xUav.handle) dev->destroy_resource_view(g_xUav);
         g_xUav = {0};
         dev->create_resource_view(g_x.res, resource_usage::unordered_access, resource_view_desc(g_x.fmt), &g_xUav);
         g_xUavOf = g_x.res.handle;
     }
-    if (!g_xUav.handle || !g_xs.srv.handle) return;
+    return g_xUav.handle && g_xs.srv.handle;
+}
+
+void Sharpen(command_list* cl) {
     Transition(cl, g_xs, resource_usage::shader_resource);
     Transition(cl, g_x, resource_usage::unordered_access);
     uint32_t params[8] = {};
@@ -1724,9 +1726,9 @@ void Sharpen(command_list* cl, device* dev) {
     u.descriptors = &g_xUav;
     cl->push_descriptors(shader_stage::all_compute, g_rcasLayout, 2, u);
     cl->dispatch((g_x.w + 7) / 8, (g_x.h + 7) / 8, 1);
-    Transition(cl, g_xs, resource_usage::unordered_access);  // DLSS writes it next frame
+    Transition(cl, g_xs, resource_usage::unordered_access);  // upscaler writes it next frame
     static bool logged = false;
-    if (!logged) logged = true, Log("DLSS output sharpened (RCAS, strength %.2f)", sharpness);
+    if (!logged) logged = true, Log("Output sharpened (RCAS, strength %.2f)", sharpness);
 }
 
 std::atomic<float> g_renderScale{1};  // render width / output width at the last TAA (1 when not upscaling)
@@ -1877,10 +1879,10 @@ bool OnTaa(command_list* cl, ListState& s) {
     const bool reset = CameraCut(scene);
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
     Transition(cl, g_x, resource_usage::unordered_access);
-    const bool sharpenDlss = tech == Tech::Dlss && g_set.sharpness >= 0.005f && RcasReady(dev) &&
+    const bool postSharpen = g_set.sharpness >= 0.005f && RcasReady(dev) &&
                              Ensure(dev, g_xs, outW, outH, td.texture.format, usage, resource_usage::unordered_access,
-                                    "DLSS output before sharpening");
-    if (sharpenDlss) Transition(cl, g_xs, resource_usage::unordered_access);
+                                    "Output before sharpening") && PrepareSharpen(dev);
+    if (postSharpen) Transition(cl, g_xs, resource_usage::unordered_access);
     // Motion for the upscaler: the game's velocity with this frame's jitter taken out (render
     // pixels), else the velocity as it is, scaled by the upscaler.
     ID3D12Resource* motionIn = reinterpret_cast<ID3D12Resource*>(motion.handle);
@@ -1899,7 +1901,7 @@ bool OnTaa(command_list* cl, ListState& s) {
         in.color = reinterpret_cast<ID3D12Resource*>(color.handle);
         in.depth = reinterpret_cast<ID3D12Resource*>(depth.handle);
         in.motion = motionIn;
-        in.output = reinterpret_cast<ID3D12Resource*>((sharpenDlss ? g_xs : g_x).res.handle);
+        in.output = reinterpret_cast<ID3D12Resource*>((postSharpen ? g_xs : g_x).res.handle);
         in.key = &g_x;  // one history, sharpened or not
         in.renderWidth = renderW, in.renderHeight = renderH;
         in.outputWidth = outW, in.outputHeight = outH;
@@ -1929,7 +1931,7 @@ bool OnTaa(command_list* cl, ListState& s) {
             }
         }
         ok = dlss::Evaluate(list, in, err);
-        if (ok && sharpenDlss) Sharpen(cl, dev);
+        if (ok && postSharpen) Sharpen(cl);
         if (ok && in.rr) {
             usedRr = true;
             g_rt.error.clear();
@@ -1945,7 +1947,7 @@ bool OnTaa(command_list* cl, ListState& s) {
         in.color = reinterpret_cast<ID3D12Resource*>(color.handle);
         in.depth = reinterpret_cast<ID3D12Resource*>(depth.handle);
         in.motion = motionIn;
-        in.output = reinterpret_cast<ID3D12Resource*>(g_x.res.handle);
+        in.output = reinterpret_cast<ID3D12Resource*>((postSharpen ? g_xs : g_x).res.handle);
         in.renderWidth = renderW, in.renderHeight = renderH;
         in.outputWidth = outW, in.outputHeight = outH;
         in.jitterX = jitterX, in.jitterY = jitterY;
@@ -1958,9 +1960,10 @@ bool OnTaa(command_list* cl, ListState& s) {
         in.cameraFar = 0;  // RE Engine: reversed Z, infinite far plane
         in.cameraFovY = yScale > 0.05f ? 2 * std::atan(1 / yScale) : 1.0f;
         in.metersPerUnit = 1.0f;  // RE Engine: metres
-        in.sharpness = g_set.sharpness;
+        in.sharpness = postSharpen ? 0.f : g_set.sharpness;
         in.reset = reset;
         ok = fsr::Evaluate(list, in, err);
+        if (ok && postSharpen) Sharpen(cl);
         if (ok && g_set.redstone && g_set.rayDebug >= 2) {
             std::lock_guard<std::mutex> rt(g_rtMutex);
             ShowRayDebug(cl, g_x, g_set.rayDebug);
@@ -2904,7 +2907,7 @@ void UpscalerOverlay() {
         if (ImGui::SliderFloat("Sharpening", &g_set.sharpness, 0.0f, 1.0f, g_set.sharpness < 0.005f ? "Off" : "%.2f"))
             changed = true;
         Help("Extra sharpening of the upscaled image (AMD's RCAS, contrast-adaptive: crisper edges without "
-             "halos). 0 = off. For DLSS and Ray Reconstruction it runs after them; for FSR it's FSR's own.");
+             "halos). Runs at output resolution after FSR or DLSS. 0 = off.");
         ImGui::SeparatorText("Ray tracing");
         ImGui::BeginDisabled(ResolvedTech() != Tech::Fsr);
         auto rayOption = [&](const char* name, bool& value) {
