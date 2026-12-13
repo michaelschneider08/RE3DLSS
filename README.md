@@ -29,7 +29,9 @@ The upstream release DLL does not include this feature.
    **Reflections**. Both default on when the master is enabled. Each reports its own
    filtering resolution. Missing inputs or unsupported contexts leave that signal alone.
 4. For flickering indirect light, start with **GI stability** at 0.75. Increase for
-   steadier lighting or decrease if you see trailing. Turn off Reflections to isolate GI.
+   steadier lighting or decrease if you see trailing. **GI smoothing** adds a second, depth-checked temporal
+   blend after AMD filtering. It defaults to 0.50. Set it to zero to compare AMD alone.
+   Turn off Reflections to isolate GI.
 5. **Redstone debug view** can split the scene (game left, Redstone right), show
    either lighting signal before and after AMD filtering, or amplify its absolute
    difference by 8. The difference shows changes, not a quality score. The selected
@@ -48,6 +50,14 @@ GPU time. The GI conversion is approximate. The game supplies no separate hit
 distance in these buffers, so GI uses a far-distance proxy. Camera reprojection
 does not account for independent object motion. Check for ghosting and changes
 in brightness. Run `python tests/redstone.py` for offline checks.
+
+### Render presets on Proton
+
+The DLL sends the preset to Lua at startup and on selection. Lua polls every 30
+frames. On systems without Present callbacks the plugin measures the final
+output draw for the display size. In gameplay the status should show both the
+actual input and output dimensions below 100%. At 2560×1440, Performance targets
+1280×720. Choose Native or the game's own slider to restore the prior behavior.
 
 ## What's new in 2.0
 

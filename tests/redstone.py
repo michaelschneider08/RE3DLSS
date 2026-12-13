@@ -47,6 +47,20 @@ class RayBindings(unittest.TestCase):
             self.assertIsNone(pending)
 
 
+    def test_display_size_without_present(self):
+        source = (ROOT / 'src/upscaler.cpp').read_text()
+        def shader(name):
+            return re.search(rf'{name} = 0x([0-9a-f]+);', source)[1]
+        for index, expected in [(1, '3840x2160'), (2, '1920x1080')]:
+            capture = (ROOT / f'docs/captures/RE3DLSS-frame-{index}.txt').read_text()
+            draws = re.findall(r'FULLSCREEN ps(\w+) .*?viewport (\d+x\d+) .*?-> .*?tex (\d+x\d+)', capture)
+            outputs = [(vp,tex) for ps,vp,tex in draws if ps == shader('kOutputPs')]
+            self.assertGreater(len(outputs), 0)
+            self.assertTrue(all(vp == tex == '3840x2160' for vp,tex in outputs))
+            self.assertIn((shader('kTaaPs'), expected, expected), draws)
+            if index == 2:
+                self.assertIn((shader('kCopyPs'), '3840x2160', '3840x2160'), draws)
+
     def test_gi_roundtrip(self):
         # Compare the GI inverse with the RGB reconstruction in cs4e928452.
         import struct

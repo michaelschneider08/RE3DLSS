@@ -1,6 +1,8 @@
 // Called inside the dispatch hook. Hold g_resMutex then g_rtMutex, as in the TAA pass.
 struct RayState {
     Texture raw, ray, backup, packed, result, guides[5], packedCoCg, backupCoCg;
+    Texture history[2];
+    int latest = -1;
     pipeline_layout layout[3] = {};
     pipeline pipe[3] = {};
     // The last completed TAA replacement identifies the next RT -> TAA interval.
@@ -12,6 +14,7 @@ struct RayState {
 } rays, giRays;
 
 void DestroySignal(device* dev, RayState& rays) {
+    for (auto& t : rays.history) Retire(t);
     Retire(rays.packedCoCg);
     Retire(rays.backupCoCg);
     for (auto& t : rays.guides) Retire(t);
@@ -33,11 +36,11 @@ bool RayPipeline(device* dev, RayState& rays, int pass) {
     c.count = 40;
     c.visibility = shader_stage::all_compute;
     descriptor_range srv = {};
-    srv.count = pass == 2 ? 2 : pass ? (gi ? 4 : 1) : 5;
+    srv.count = pass == 2 ? 2 : pass ? (gi ? 7 : 1) : 5;
     srv.visibility = shader_stage::all_compute;
     srv.type = descriptor_type::shader_resource_view;
     descriptor_range uav = srv;
-    uav.count = pass == 2 ? 1 : pass ? (gi ? 2 : 1) : 5;
+    uav.count = pass == 2 ? 1 : pass ? (gi ? 3 : 1) : 5;
     uav.type = descriptor_type::unordered_access_view;
     const pipeline_layout_param params[] = {pipeline_layout_param(c),pipeline_layout_param(srv),pipeline_layout_param(uav)};
     shader_desc cs = {};
@@ -144,16 +147,24 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
         return status = "Ray output allocation failed", false;
     if (gi && (!ensure(rays.packedCoCg,half4) || !Ensure(dev,rays.backupCoCg,w,h,half4,src|dst,dst,"GI backup")))
         return status = "GI output allocation failed", false;
+    // GI pack also writes the next history. Keep the read/write images distinct.
+    const float smoothing = std::fmin(0.9f,std::fmax(0.f,g_set.giSmoothing));
+    const int next = rays.latest == 0 ? 1 : 0;
+    if (gi) {
+        for (auto& t : rays.history)
+            if (!ensure(t,half4)) return status = "GI history allocation failed", false;
+        constants[39] = (in.reset || rays.latest < 0) ? 0.f : smoothing;
+    }
     auto run = [&](int pass, resource_view* srvs, resource_view* uavs) {
         auto layout = rays.layout[pass];
         cl->bind_pipeline(pipeline_stage::all_compute,rays.pipe[pass]);
         cl->push_constants(shader_stage::all_compute,layout,0,0,40,constants);
         descriptor_table_update u = {};
-        u.count = pass ? (gi ? 4 : 1) : 5;
+        u.count = pass ? (gi ? 7 : 1) : 5;
         u.type = descriptor_type::shader_resource_view;
         u.descriptors = srvs;
         cl->push_descriptors(shader_stage::all_compute,layout,1,u);
-        u.count = pass ? (gi ? 2 : 1) : 5;
+        u.count = pass ? (gi ? 3 : 1) : 5;
         u.type = descriptor_type::unordered_access_view;
         u.descriptors = uavs;
         cl->push_descriptors(shader_stage::all_compute,layout,2,u);
@@ -176,11 +187,20 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
     }
     Transition(cl,rays.result,read);
     Transition(cl,rays.packed,write);
-    resource_view packInputs[] = {rays.result.srv,inputs[3],inputs[4],rays.guides[2].srv};
-    resource_view packOutputs[] = {rays.packed.rtv,rays.packedCoCg.rtv};
+    if (gi) {
+        Transition(cl,rays.history[1-next],read);
+        Transition(cl,rays.history[next],write);
+    }
+    resource_view packInputs[] = {rays.result.srv,inputs[3],inputs[4],rays.guides[2].srv,
+                                  rays.guides[0].srv,rays.guides[1].srv,rays.history[1-next].srv};
+    resource_view packOutputs[] = {rays.packed.rtv,rays.packedCoCg.rtv,rays.history[next].rtv};
     if (gi) Transition(cl,rays.packedCoCg,write);
     run(1,packInputs,packOutputs);
-    if (gi) Transition(cl,rays.packedCoCg,src);
+    if (gi) {
+        Transition(cl,rays.packedCoCg,src);
+        Transition(cl,rays.history[next],read);
+        rays.latest = next;
+    }
     Transition(cl,rays.packed,src);
     Restore(cl,s);
     swaps[0] = {target,state,&rays.backup,&rays.packed};
@@ -191,7 +211,7 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
     ++rays.dispatches;
     if (rays.dispatches == 2 || rays.dispatches == 120 || rays.dispatches % 1800 == 0)
         Log("Redstone %s: %llu dispatches, render %llu, present %llu, reset %d",
-            gi ? "GI" : "reflections", rays.dispatches, g_replaced, g_frame, int(in.reset));
+            gi ? "GI" : "reflections", rays.dispatches, g_replaced, g_presentCount.load(), int(in.reset));
     if (in.reset || status.rfind("Filtering",0) != 0)
         status = "Filtering at " + std::to_string(w) + "x" + std::to_string(h);
     return true;
@@ -283,7 +303,8 @@ void ShowRayDebug(command_list* cl, Texture& output, int view) {
     if (!uav.handle) return;
     auto layout = signal.layout[2];
     float params[] = {float(output.w),float(output.h),normals ? 3.f : float((view-2)%3),g_set.rayDebugGain};
-    resource_view inputs[] = {signal.guides[normals ? 2 : 4].srv,signal.result.srv};
+    resource_view inputs[] = {signal.guides[normals ? 2 : 4].srv,
+                              signal.latest >= 0 ? signal.history[signal.latest].srv : signal.result.srv};
     constexpr auto write = resource_usage::unordered_access;
     cl->barrier(output.res,write,write);
     cl->bind_pipeline(pipeline_stage::all_compute,signal.pipe[2]);

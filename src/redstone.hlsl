@@ -22,7 +22,49 @@ Texture2D<float4> Result : register(t0);
 Texture2D<uint> OriginalSH : register(t1);
 Texture2D<float4> OriginalCoCg : register(t2);
 Texture2D<float4> Normals : register(t3);
+Texture2D<float> LinearDepth : register(t4);
+Texture2D<float4> Velocity : register(t5);
+Texture2D<float4> History : register(t6);
 RWTexture2D<float4> PackedCoCg : register(u1);
+RWTexture2D<float4> NextHistory : register(u2);
+cbuffer GIParams : register(b0) { float Blend : packoffset(c9.w); };
+
+// Reproject in signal pixels, reject newly visible surfaces and clamp the
+// previous light to the current neighborhood before blending. Alpha holds Z.
+float3 Stabilize(uint2 p, uint2 size, float3 current, float z) {
+    if (Blend <= 0 || abs(z) < 0.001 || abs(z) > 65000) return current;
+    float3 mv = Velocity[p].xyz;
+    float2 shift = mv.xy * size;
+    float2 prev = float2(p) + shift;
+    if (any(prev < 0) || any(prev > float2(size-1))) return current;
+    int2 base = int2(floor(prev));
+    float2 f = frac(prev);
+    float expected = z + mv.z;
+    float tolerance = max(0.015, abs(expected)*0.015);
+    float3 sum = 0;
+    float total = 0;
+    [unroll] for (int j=0;j<2;j++) [unroll] for (int i=0;i<2;i++) {
+        float4 old = History[min(base+int2(i,j),int2(size)-1)];
+        float weight = (i ? f.x : 1-f.x)*(j ? f.y : 1-f.y);
+        weight *= saturate(1-abs(old.w-expected)/tolerance);
+        sum += old.rgb*weight;
+        total += weight;
+    }
+    if (total < 0.2) return current;
+    float3 lo = current, hi = current;
+    [unroll] for (int k=0;k<4;k++) {
+        int2 offset = k==0 ? int2(-1,0) : k==1 ? int2(1,0) : k==2 ? int2(0,-1) : int2(0,1);
+        int2 q = clamp(int2(p)+offset,0,int2(size)-1);
+        float3 v = Result[q].rgb;
+        if (abs(LinearDepth[q]-z) < tolerance) {
+            lo = min(lo,v);
+            hi = max(hi,v);
+        }
+    }
+    float3 margin = current*0.08 + 0.0001;
+    float3 bounded = clamp(sum/total,max(0,lo-margin),hi+margin);
+    return lerp(current,bounded,Blend*total/(1+0.05*length(shift)));
+}
 uint PackSH(float3 v) {
     float3 a = abs(v);
     uint e = (uint)clamp(ceil(log2(max(1e-8,max(a.x,max(a.y,a.z)))))+15,0,31);
@@ -38,6 +80,11 @@ void main(uint2 p : SV_DispatchThreadID) {
     Packed.GetDimensions(w,h);
     if (p.x >= w || p.y >= h) return;
     float3 rgb = clamp(Result[p].rgb, 0, 65504);
+#ifdef GI
+    float z = LinearDepth[p];
+    rgb = clamp(Stabilize(p,uint2(w,h),rgb,z),0,65504);
+    NextHistory[p] = float4(rgb,clamp(z,-65504,65504));
+#endif
     float peak = max(rgb.r,max(rgb.g,rgb.b));
     rgb /= 1 + peak;
 #ifdef GI

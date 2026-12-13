@@ -135,6 +135,7 @@ struct Settings {
     // guideView: debug view of one guide (not saved).
     bool redstone = false, rayGI = true, raySpec = true;
     float giStability = 0.75f;
+    float giSmoothing = 0.5f;
     float rayDebugGain = 4.f;  // stops, diagnostic display only
     int rayDebug = 0;  // session only
     bool rr = false;
@@ -179,6 +180,7 @@ void LoadSettings() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "FSRRayRegeneration", g_set.redstone);
     reshade::get_config_value(nullptr, RD_PRODUCT, "FSRRayGI", g_set.rayGI);
     reshade::get_config_value(nullptr, RD_PRODUCT, "FSRGIStability", g_set.giStability);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FSRGISmoothing", g_set.giSmoothing);
     reshade::get_config_value(nullptr, RD_PRODUCT, "FSRRayReflections", g_set.raySpec);
     reshade::get_config_value(nullptr, RD_PRODUCT, "RrModel", g_set.rrPreset);
     if (g_set.rrPreset != 0 && (g_set.rrPreset < 4 || g_set.rrPreset > 6)) g_set.rrPreset = 0;
@@ -206,6 +208,7 @@ void SaveSettings() {
     reshade::set_config_value(nullptr, RD_PRODUCT, "FSRRayRegeneration", g_set.redstone);
     reshade::set_config_value(nullptr, RD_PRODUCT, "FSRRayGI", g_set.rayGI);
     reshade::set_config_value(nullptr, RD_PRODUCT, "FSRGIStability", g_set.giStability);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "FSRGISmoothing", g_set.giSmoothing);
     reshade::set_config_value(nullptr, RD_PRODUCT, "FSRRayReflections", g_set.raySpec);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RrModel", g_set.rrPreset);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RrDenoiser", g_set.rrDenoise);
@@ -739,6 +742,7 @@ bool CameraCut(const float* scene) {
 
 std::mutex g_resMutex;  // everything in this section
 device* g_dev = nullptr;
+std::atomic<uint64_t> g_presentCount{0};
 uint64_t g_frame = 0;
 uint64_t g_lastRun = 0;  // g_frame + 1 when an upscaler last ran
 uint32_t g_outW = 0, g_outH = 0;  // the swap chain's size
@@ -1953,7 +1957,7 @@ bool OnTaa(command_list* cl, ListState& s) {
     ++g_replaced;
     if (g_replaced == 120 || g_replaced % 1800 == 0)
         Log("Upscaler: %llu rendered, %llu presents, GI %llu, specular %llu",
-            g_replaced, g_frame, giRays.dispatches, rays.dispatches);
+            g_replaced, g_presentCount.load(), giRays.dispatches, rays.dispatches);
     if (g_replaced == 1 || !g_lastError.empty() || mode != g_mode)
         Log("Upscaler running: %s, jitter %.3f %.3f px%s", mode.c_str(), jitterX, jitterY, reset ? ", reset" : "");
     g_mode = mode;
@@ -2371,8 +2375,10 @@ std::wstring DataDir() { return ExeDir() + L"reframework\\data\\"; }
 float WantedScale() { return g_set.enabled && g_set.mode > 0 ? kModes[g_set.mode].scale : 0; }
 
 float g_writtenScale = -1;
+std::mutex g_scriptMutex;
 
 void WriteWantedScale() {
+    std::lock_guard<std::mutex> lock(g_scriptMutex);
     const float want = WantedScale();
     if (want == g_writtenScale) return;
     CreateDirectoryW((ExeDir() + L"reframework").c_str(), nullptr);
@@ -2408,6 +2414,7 @@ bool ScriptStatus(float* scale) {
 // Full-resolution ray traced reflections, set by the REFramework script (RE3DLSS.lua): the wanted
 // SpecularResolution (0 = full, -1 = the game's) in reframework/data/RE3DLSS_rt.txt.
 void WriteWantedRt() {
+    std::lock_guard<std::mutex> lock(g_scriptMutex);
     static int written = -2;
     const int want = g_set.fullResReflections ? 0 : -1;
     if (want == written) return;
@@ -2468,6 +2475,58 @@ void UpscalerBeforeDraw(command_list* cl) {
     }
 }
 
+static void FinishRender(device* dev, uint32_t width, uint32_t height);
+
+static void PollUpscalerToggle() {
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    const bool down = pid == GetCurrentProcessId() && (GetAsyncKeyState(kToggleHotkey) & 0x8000);
+    if (down && !g_keyWasDown) {
+        g_set.enabled = !g_set.enabled;
+        SaveSettings();
+        Log("Upscaling %s (F9)", g_set.enabled ? "on" : "off");
+    }
+    g_keyWasDown = down;
+    g_wasEnabled = g_set.enabled;
+    WriteWantedScale();
+}
+
+
+// On Proton the active swapchain can be different from the one seen at creation.
+// The last fullscreen draw writes the actual display-sized back buffer. The
+// stretch pass also exposes the output size before the HUD, even at 50% scale.
+static void ObserveOutput(command_list* cl, const ListState& s, bool finalDraw) {
+    if (g_presentCount.load() || !s.rtvCount) return;
+    if (finalDraw) PollUpscalerToggle();
+    device* dev = cl->get_device();
+    uint32_t w = 0, h = 0;
+    const resource target = ViewResource(s.rtvs[0]);
+    if (target.handle) {
+        const auto d = dev->get_resource_desc(target);
+        w = d.texture.width;
+        h = d.texture.height;
+    } else if (s.hasVp && s.vp.width > 0 && s.vp.height > 0) {
+        w = static_cast<uint32_t>(s.vp.width);
+        h = static_cast<uint32_t>(s.vp.height);
+    }
+    if (w < 320 || h < 180) return;
+    {
+        std::lock_guard<std::mutex> lock(g_resMutex);
+        if (w != g_outW || h != g_outH) {
+            Log("Display size from RE3 %s: %ux%u (no Present callback)",finalDraw ? "output" : "stretch",w,h);
+            g_outW = w;
+            g_outH = h;
+        }
+        // Age GPU resources only once for each completed render. Menus and
+        // multiple output draws must not advance the retirement queue.
+        static uint64_t finished = 0;
+        if (!finalDraw || finished == g_replaced) return;
+        finished = g_replaced;
+    }
+    FinishRender(dev,w,h);
+}
+
 bool UpscalerOnDraw(command_list* cl, uint32_t vertices, uint32_t instances) {
     ListState* s = State(cl);
     if (!s) return false;
@@ -2483,7 +2542,10 @@ bool UpscalerOnDraw(command_list* cl, uint32_t vertices, uint32_t instances) {
         GiveFrameGen(cl, *s);
         return replaced;
     }
-    if (id == kOutputPs) NoteOutputPass(cl, *s, vertices, instances);
+    if (id == kOutputPs) {
+        NoteOutputPass(cl, *s, vertices, instances);
+        ObserveOutput(cl,*s,true);
+    } else if (id == kCopyPs) ObserveOutput(cl,*s,false);
     if (!g_set.enabled) return false;
     switch (id) {
         case kBloomPs: OnBloom(cl, *s); return false;
@@ -2496,7 +2558,14 @@ bool UpscalerOnDraw(command_list* cl, uint32_t vertices, uint32_t instances) {
 }
 
 void UpscalerPresent(swapchain* sc) {
-    UpdateMipBias(sc->get_device());
+    ++g_presentCount;
+    PollUpscalerToggle();
+    const auto bd = sc->get_device()->get_resource_desc(sc->get_current_back_buffer());
+    FinishRender(sc->get_device(),bd.texture.width,bd.texture.height);
+}
+
+static void FinishRender(device* dev, uint32_t width, uint32_t height) {
+    UpdateMipBias(dev);
     WriteWantedRt();
     dlss::EndFrame();
     fsr::EndFrame();
@@ -2507,8 +2576,7 @@ void UpscalerPresent(swapchain* sc) {
     {
         std::lock_guard<std::mutex> lock(g_resMutex);
         ++g_frame;
-        const resource_desc bd = sc->get_device()->get_resource_desc(sc->get_current_back_buffer());
-        g_outW = bd.texture.width, g_outH = bd.texture.height;
+        g_outW = width, g_outH = height;
         for (size_t i = 0; i < g_old.size();) {
             if (g_frame - g_old[i].frame < 8 || !g_dev) {
                 ++i;
@@ -2523,18 +2591,6 @@ void UpscalerPresent(swapchain* sc) {
         const bool upscaling = g_set.enabled && g_up.lastFrame != UINT64_MAX && g_up.lastFrame + 2 >= g_frame;
         if (!upscaling && !g_patches.empty() && g_dev) UnpatchAll(g_dev);
     }
-    HWND fg = GetForegroundWindow();
-    DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
-    const bool down = pid == GetCurrentProcessId() && (GetAsyncKeyState(kToggleHotkey) & 0x8000);
-    if (down && !g_keyWasDown) {
-        g_set.enabled = !g_set.enabled;
-        SaveSettings();
-        Log("Upscaling %s (F9)", g_set.enabled ? "on" : "off");
-    }
-    g_keyWasDown = down;
-    g_wasEnabled = g_set.enabled;
-    WriteWantedScale();
     if (!g_samplerStatsLogged && g_frame > 600) {
         g_samplerStatsLogged = true;
         Log("samplers: %u material ones biased by %.2f, %u others", g_samplersBiased.load(), g_mipBias.load(), g_samplersOther.load());
@@ -2675,6 +2731,9 @@ void UpscalerOverlay() {
             if (g_set.rayGI) {
                 changed |= ImGui::SliderFloat("GI stability", &g_set.giStability, 0.f, 1.f, "%.2f");
                 Help("Higher values favor temporal stability. Lower this if moving surfaces leave trails.");
+                changed |= ImGui::SliderFloat("GI smoothing", &g_set.giSmoothing, 0.f, 0.9f, "%.2f");
+                Help("Blends motion-compensated lighting history after AMD denoising. Zero disables extra smoothing. "
+                     "Reduce it if moving objects leave trails.");
             }
             changed |= ImGui::Checkbox("Reflections", &g_set.raySpec);
             static const char* views[] = {"Off", "Game left / Redstone right", "GI before", "GI after",
@@ -2834,11 +2893,18 @@ void UpscalerOverlay() {
         ImGui::EndTabItem();
     }
     ImGui::EndTabBar();
-    if (changed) SaveSettings();
+    if (changed) {
+        SaveSettings();
+        WriteWantedScale();
+        WriteWantedRt();
+    }
 }
 
 void UpscalerInit() {
     LoadSettings();
+    // Publish the saved preset before Lua starts, even without a DXGI Present.
+    WriteWantedScale();
+    WriteWantedRt();
     reshade::register_event<reshade::addon_event::init_command_list>(&OnInitList);
     reshade::register_event<reshade::addon_event::destroy_command_list>(&OnDestroyList);
     reshade::register_event<reshade::addon_event::reset_command_list>(&OnResetList);
