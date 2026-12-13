@@ -61,6 +61,8 @@
 #include <descriptor_tracking.hpp>  // rdx's (src/rdx)
 #include "blit_ps.h"  // kBlitPs, kBlitVs: blit.hlsl compiled by build.ps1
 #include "blit_vs.h"
+#include "redstone_cs.h"
+#include "pack_ray_cs.h"
 #include "guide_cs.h"       // kGuideCs: guide.hlsl (Ray Reconstruction guides from the G-buffer)
 #include "guide_view_cs.h"  // kGuideViewCs: guide_view.hlsl (guide debug view)
 #include "rcas_cs.h"        // kRcasCs: rcas.hlsl (sharpening after DLSS)
@@ -128,6 +130,7 @@ struct Settings {
     // but noisy at the game's own (sparse half-size rays): 3 Auto (default since 2026-11-19, ini key
     // RrDenoiser so everyone moves to it once) picks 1 when the game traces at the render size, else 0.
     // guideView: debug view of one guide (not saved).
+    bool redstone = false;
     bool rr = false;
     int rrPreset = 0;
     int rrDenoise = 3;
@@ -167,6 +170,7 @@ void LoadSettings() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "Mode", g_set.mode);
     if (g_set.mode < 0 || g_set.mode >= kModeCount) g_set.mode = 0;
     reshade::get_config_value(nullptr, RD_PRODUCT, "RayReconstruction", g_set.rr);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FSRRayRegeneration", g_set.redstone);
     reshade::get_config_value(nullptr, RD_PRODUCT, "RrModel", g_set.rrPreset);
     if (g_set.rrPreset != 0 && (g_set.rrPreset < 4 || g_set.rrPreset > 6)) g_set.rrPreset = 0;
     reshade::get_config_value(nullptr, RD_PRODUCT, "RrDenoiser", g_set.rrDenoise);
@@ -190,6 +194,7 @@ void SaveSettings() {
     reshade::set_config_value(nullptr, RD_PRODUCT, "EffectMask", g_set.effectMask);
     reshade::set_config_value(nullptr, RD_PRODUCT, "Mode", g_set.mode);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RayReconstruction", g_set.rr);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "FSRRayRegeneration", g_set.redstone);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RrModel", g_set.rrPreset);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RrDenoiser", g_set.rrDenoise);
     reshade::set_config_value(nullptr, RD_PRODUCT, "MotionFix", g_set.mvFix);
@@ -1366,6 +1371,7 @@ void RtShowGuide(command_list* cl, resource output, int which, uint32_t renderW,
     cl->barrier(output, resource_usage::unordered_access, resource_usage::unordered_access);
 }
 
+void DestroyRays(device* dev);
 void RtDestroy(device* dev) {
     std::lock_guard<std::mutex> lock(g_rtMutex);
     for (auto& [k, v] : g_rt.views) dev->destroy_resource_view(v);
@@ -1378,6 +1384,7 @@ void RtDestroy(device* dev) {
     if (g_rt.layout.handle) dev->destroy_pipeline_layout(g_rt.layout);
     if (g_rt.viewLayout.handle) dev->destroy_pipeline_layout(g_rt.viewLayout);
     g_rt = RtState();
+    DestroyRays(dev);
 }
 
 // The render size: the colour texture's, or SceneInfo's screen size when the viewport is smaller.
@@ -1392,6 +1399,8 @@ void RenderSize(device* dev, resource color, const float* scene, uint32_t* w, ui
 // the pixel centre in render pixels (x right, y down). Confirmed in game with DLAA (0.1.0).
 float JitterX(const float* scene, uint32_t w) { return -scene[kProjElement0 + 2] * w * 0.5f * (g_set.flipJitterX ? -1 : 1); }
 float JitterY(const float* scene, uint32_t h) { return scene[kProjElement0 + 3] * h * 0.5f * (g_set.flipJitterY ? -1 : 1); }
+
+#include "redstone.inl"
 
 // ---------------------------------------------------------------- motion vectors without the jitter
 //
@@ -2408,11 +2417,12 @@ bool g_samplerStatsLogged = false;
 
 }  // namespace
 
-bool UpscalerOnDispatch(command_list* cl) {
+bool UpscalerOnDispatch(command_list* cl, uint32_t x, uint32_t y, uint32_t z) {
     ListState* s = State(cl);
     if (!s) return false;
     RunPending(cl, *s, false);
     const uint32_t id = PipelinePs(s->pipe);
+    if (RayPass(cl,*s,id,x,y,z)) return true;
     if (RtOnDispatch(cl, *s, id)) return true;  // a skipped ray tracing denoise pass
     if (id != kFinalCs) return false;
     if (g_set.enabled && OnFinalCompute(cl, *s)) return true;
@@ -2633,6 +2643,15 @@ void UpscalerOverlay() {
         Help("Extra sharpening of the upscaled image (AMD's RCAS, contrast-adaptive: crisper edges without "
              "halos). 0 = off. For DLSS and Ray Reconstruction it runs after them; for FSR it's FSR's own.");
         ImGui::SeparatorText("Ray tracing");
+        ImGui::BeginDisabled(ResolvedTech() != Tech::Fsr);
+        changed |= ImGui::Checkbox("FSR Ray Regeneration (experimental)", &g_set.redstone);
+        Help("AMD Redstone for reflections. Requires FSR, in-game ray tracing, a supported Radeon and "
+             "amd_fidelityfx_denoiser_dx12.dll. Motion is estimated from the camera.");
+        ImGui::EndDisabled();
+        if (g_set.redstone && ResolvedTech() == Tech::Fsr) {
+            std::lock_guard<std::mutex> lock(g_rtMutex);
+            ImGui::TextDisabled("%s", rays.status.c_str());
+        }
         {
             ImGui::BeginDisabled(ResolvedTech() == Tech::Fsr);
             if (ImGui::Checkbox("Ray Reconstruction", &g_set.rr)) {

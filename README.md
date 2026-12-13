@@ -13,6 +13,35 @@ release v1.5.9.1 crashes with frame generation). **ReShade isn't needed any more
 calls itself. ReShade can stay installed for other add-ons such as RenoDX HDR, which still work
 with it.
 
+## Experimental AMD FSR Ray Regeneration (Redstone)
+
+This branch adds an opt-in reflection denoiser. Build the plugin from this branch.
+The upstream release DLL does not include this feature.
+
+1. Use a supported Radeon RX 9000 series GPU and driver. Copy
+   `amd_fidelityfx_denoiser_dx12.dll` from the [AMD FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin)
+   beside `re3.exe` with the other FSR DLLs. The build script includes it in installs
+   and packages when present in `third_party/fidelityfx/bin`.
+2. Enable TAA and ray tracing in RE3. Choose FSR in RE3DLSS, then enable
+   **FSR Ray Regeneration (experimental)** under Ray tracing. The saved setting
+   is `FSRRayRegeneration`, off by default.
+3. In gameplay, check for “Filtering reflections at” and the traced dimensions.
+   A missing provider, incompatible inputs or dispatch error leaves the game's
+   filtered reflections intact. Restart after installing a missing DLL.
+
+The plugin snapshots raw specular radiance and hit distance after shading, runs
+AMD's indirect specular denoiser at the traced resolution, then substitutes its
+output for the reflection input during RT composition. It restores game history
+afterward. The original filtering passes still cost GPU time. Diffuse GI uses
+the game’s denoiser. Motion comes from camera reprojection, so moving objects
+may ghost. The hit distance and radiance conversion are inferred from captured
+shaders and need in-game validation.
+
+For a smoke test, compare the same glossy surface with the feature off and on,
+pan past moving objects, toggle full-resolution reflections, change resolution
+and load a save. Check the log for history resets. Repeat without the denoiser DLL
+to check fallback. Run `python tests/redstone.py` to verify the recorded bindings.
+
 ## What's new in 2.0
 
 - **2.0.3**: works with REFramework's stable release v1.5.9.1 too, and REFramework now comes

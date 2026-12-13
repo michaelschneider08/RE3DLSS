@@ -882,7 +882,7 @@ void Pass(command_list* cl, bool compute, const std::string& head) {
 }
 
 bool OnDispatch(command_list* cl, uint32_t x, uint32_t y, uint32_t z) {
-    const bool replaced = rd::UpscalerOnDispatch(cl);
+    const bool replaced = rd::UpscalerOnDispatch(cl, x, y, z);
     if (Recording()) Pass(cl, true, Format("%u x %u x %u%s", x, y, z, replaced ? " (replaced by DLSS)" : ""));
     return replaced;
 }

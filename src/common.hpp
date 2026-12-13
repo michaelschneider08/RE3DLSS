@@ -72,7 +72,7 @@ void FrameGenTag(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, unsigne
 void UpscalerInit();
 void UpscalerShutdown();
 bool UpscalerOnDraw(reshade::api::command_list* cl, uint32_t vertices, uint32_t instances);  // true: draw replaced
-bool UpscalerOnDispatch(reshade::api::command_list* cl);  // true: dispatch replaced
+bool UpscalerOnDispatch(reshade::api::command_list* cl, uint32_t x, uint32_t y, uint32_t z);  // true: dispatch replaced
 void UpscalerBeforeDraw(reshade::api::command_list* cl);  // other draws: ends a redirect
 void UpscalerPresent(reshade::api::swapchain* sc);
 void UpscalerOverlay();
