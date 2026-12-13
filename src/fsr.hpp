@@ -15,6 +15,7 @@ struct RayInputs {
     bool reset, diffuse;
     float stability;
 };
+void ResetRayContexts();
 bool PrepareRay(bool diffuse, unsigned w, unsigned h, std::string& status);
 bool Denoise(ID3D12GraphicsCommandList* list, const RayInputs& in, std::string& status);
 

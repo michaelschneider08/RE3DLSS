@@ -29,6 +29,7 @@ RWTexture2D<float4> PackedCoCg : register(u1);
 RWTexture2D<float4> NextHistory : register(u2);
 cbuffer GIParams : register(b0) {
     float Spatial : packoffset(c0.x);
+    float Fast : packoffset(c0.y);
     float Blend : packoffset(c9.w);
 };
 
@@ -45,7 +46,7 @@ float3 SpatialGI(int2 p, int2 size, float3 center, float z) {
     float dz = max(0.01,abs(z)*0.02);
     const int2 offsets[8] = {int2(2,0),int2(-2,0),int2(0,2),int2(0,-2),
                              int2(-4,-4),int2(4,-4),int2(-4,4),int2(4,4)};
-    [unroll] for (int i=0;i<8;++i) {
+    [loop] for (int i=0;i<(Fast > 0 ? 4 : 8);++i) {
         int2 q = clamp(p+offsets[i],0,size-1);
         float4 other = Normals[q];
         float3 light = clamp(Result[q].rgb,0,65504);
@@ -63,9 +64,9 @@ float3 SpatialGI(int2 p, int2 size, float3 center, float z) {
 
 // Reproject in signal pixels, reject newly visible surfaces and clamp the
 // previous light to the current neighborhood before blending. Alpha holds Z.
-float3 Stabilize(uint2 p, uint2 size, float3 current, float z) {
+float3 Stabilize(uint2 p, uint2 size, int2 guide, int2 guideSize, float3 current, float z) {
     if (Blend <= 0 || abs(z) < 0.001 || abs(z) > 65000) return current;
-    float3 mv = Velocity[p].xyz;
+    float3 mv = Velocity[guide].xyz;
     float2 shift = mv.xy * size;
     float2 prev = float2(p) + shift;
     if (any(prev < 0) || any(prev > float2(size-1))) return current;
@@ -86,7 +87,7 @@ float3 Stabilize(uint2 p, uint2 size, float3 current, float z) {
     float3 lo = current, hi = current;
     [unroll] for (int k=0;k<4;k++) {
         int2 offset = k==0 ? int2(-1,0) : k==1 ? int2(1,0) : k==2 ? int2(0,-1) : int2(0,1);
-        int2 q = clamp(int2(p)+offset,0,int2(size)-1);
+        int2 q = clamp(guide+offset,0,guideSize-1);
         float3 v = Result[q].rgb;
         if (abs(LinearDepth[q]-z) < tolerance) {
             lo = min(lo,v);
@@ -111,11 +112,28 @@ void main(uint2 p : SV_DispatchThreadID) {
     uint w,h;
     Packed.GetDimensions(w,h);
     if (p.x >= w || p.y >= h) return;
-    float3 rgb = clamp(Result[p].rgb, 0, 65504);
+    // Keep RE3's packed signals and temporal history at their original extent.
+    uint rw,rh;
+    Result.GetDimensions(rw,rh);
+    int2 extent = int2(rw,rh);
+    float2 pos = (p+0.5)*float2(rw,rh)/float2(w,h)-0.5;
+    int2 guide = clamp(int2(floor(pos+0.5)),0,extent-1);
+    float3 rgb;
+    if (rw == w && rh == h) {
+        rgb = Result[p].rgb;
+    } else {
+        int2 a = int2(floor(pos));
+        int2 b = min(a+1,extent-1);
+        a = max(a,0);
+        float2 f = frac(pos);
+        rgb = lerp(lerp(Result[a].rgb,Result[int2(b.x,a.y)].rgb,f.x),
+                   lerp(Result[int2(a.x,b.y)].rgb,Result[b].rgb,f.x),f.y);
+    }
+    rgb = clamp(rgb,0,65504);
 #ifdef GI
-    float z = LinearDepth[p];
-    rgb = SpatialGI(p,uint2(w,h),rgb,z);
-    rgb = clamp(Stabilize(p,uint2(w,h),rgb,z),0,65504);
+    float z = LinearDepth[guide];
+    rgb = SpatialGI(guide,extent,rgb,z);
+    rgb = clamp(Stabilize(p,uint2(w,h),guide,extent,rgb,z),0,65504);
     NextHistory[p] = float4(rgb,clamp(z,-65504,65504));
 #endif
     float peak = max(rgb.r,max(rgb.g,rgb.b));
@@ -123,7 +141,7 @@ void main(uint2 p : SV_DispatchThreadID) {
 #ifdef GI
     float4 c = OriginalCoCg[p];
     float3 sh = UnpackSH(OriginalSH[p]);
-    float3 n = DecodeOct(Normals[p].xy);
+    float3 n = DecodeOct(Normals[guide].xy);
     float y = dot(rgb,float3(0.25,0.5,0.25));
     float oldY = 2*(1.0233267*dot(sh,n.xzy)+0.8862269*c.x);
     // Preserve the directional lobe where well conditioned. Rebuild DC at dark edges.
@@ -167,6 +185,9 @@ void main(uint2 p : SV_DispatchThreadID) {
     Depth.GetDimensions(w,h);
     uint2 q = min(uint2((p+0.5)*float2(w,h)/Size.xy),uint2(w-1,h-1));
     float2 uv = (q+0.5)/float2(w,h);
+    uint sw,sh;
+    Raw.GetDimensions(sw,sh);
+    uint2 signal = min(uint2((p+0.5)*float2(sw,sh)/Size.xy),uint2(sw-1,sh-1));
     float d = Depth[q];
     float4 world = mul(float4(uv*float2(2,-2)+float2(-1,1),d,1),InverseVP);
     bool valid = d > 0 && world.w > 1e-7;
@@ -180,7 +201,7 @@ void main(uint2 p : SV_DispatchThreadID) {
     float3 n = DecodeOct(nr.xy);
 #ifdef GI
     Albedo[p] = float4(bc.rgb*(1-(nr.w > 0.667 ? bc.a : 0)),1);
-    float3 rgb = DecodeGI(UnpackSH(Raw[p]),CoCg[p],n);
+    float3 rgb = DecodeGI(UnpackSH(Raw[signal]),CoCg[signal],n);
     // The game's filtered diffuse history has no independent hit distance.
     float distanceHit = 65504.0;
 #else
@@ -189,8 +210,8 @@ void main(uint2 p : SV_DispatchThreadID) {
     float4 r = nr.z*float4(-1,-0.0275,-0.572,0.022)+float4(1,0.0425,1.04,-0.04);
     float2 ab = float2(-1.04,1.04)*(min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y)+r.zw;
     Albedo[p] = float4(saturate(f0*ab.x+ab.y),1);
-    float3 rgb = max(UnpackSH(Raw[p]),0);
-    float distanceHit = f16tof32(Ray[p]>>16);
+    float3 rgb = max(UnpackSH(Raw[signal]),0);
+    float distanceHit = f16tof32(Ray[signal]>>16);
 #endif
     Noisy[p] = float4(min(rgb/max(1-max(rgb.x,max(rgb.y,rgb.z)),0.0001),65504),
                       min(abs(distanceHit),65504));

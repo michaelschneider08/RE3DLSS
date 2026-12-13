@@ -360,6 +360,11 @@ void RetireRay() {
 }
 }
 
+void ResetRayContexts() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    RetireRay(); // deferred destruction, including cached initialization/dispatch failures
+}
+
 bool PrepareRay(bool diffuse, unsigned w, unsigned h, std::string& status) {
     std::lock_guard<std::mutex> lock(g_mutex);
     auto& state = rayContexts[diffuse];

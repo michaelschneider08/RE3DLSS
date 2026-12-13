@@ -51,6 +51,7 @@ void RdxFillSlots(int* s) {
     s[kListCopyTextureRegion] = SLOT(ID3D12GraphicsCommandListVtbl, CopyTextureRegion);
     s[kListCopyResource] = SLOT(ID3D12GraphicsCommandListVtbl, CopyResource);
     s[kListResolveSubresource] = SLOT(ID3D12GraphicsCommandListVtbl, ResolveSubresource);
+    s[kListIASetPrimitiveTopology] = SLOT(ID3D12GraphicsCommandListVtbl, IASetPrimitiveTopology);
     s[kListRSSetViewports] = SLOT(ID3D12GraphicsCommandListVtbl, RSSetViewports);
     s[kListRSSetScissorRects] = SLOT(ID3D12GraphicsCommandListVtbl, RSSetScissorRects);
     s[kListSetPipelineState] = SLOT(ID3D12GraphicsCommandListVtbl, SetPipelineState);

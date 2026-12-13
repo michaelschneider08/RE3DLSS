@@ -28,6 +28,12 @@ The upstream release DLL does not include this feature.
 3. Under the master toggle, select **Diffuse GI stabilization** and/or
    **Reflections**. Both default on when the master is enabled. Each reports its own
    filtering resolution. Missing inputs or unsupported contexts leave that signal alone.
+   **Fast Ray Regeneration** (default on, `FSRFastRays=1`) reduces each denoiser
+   dimension of at least 512 pixels by half. A 1920×1080 signal runs at 960×540
+   and is interpolated back before composition. This can soften reflections
+   and fine light boundaries. It leaves the display and FSR upscaler sizes unchanged.
+   Disable it for the original denoising resolution. Changing these toggles
+   resets both histories and exits debug views at the next ray tracing pass.
 4. For flickering indirect light, start with **GI stability** at 0.75. Increase for
    steadier lighting or decrease if you see trailing. **GI smoothing** adds a second, depth-checked temporal
    blend after AMD filtering. It defaults to 0.50. **GI spatial smoothing** averages nearby

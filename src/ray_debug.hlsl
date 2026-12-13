@@ -9,7 +9,9 @@ void main(uint2 p : SV_DispatchThreadID) {
     uint w,h;
     Before.GetDimensions(w,h);
     uint2 q = min(uint2((p+0.5)*float2(w,h)/SizeMode.xy),uint2(w-1,h-1));
-    float3 a = Before[q].rgb, b = After[q].rgb;
+    After.GetDimensions(w,h);
+    uint2 r = min(uint2((p+0.5)*float2(w,h)/SizeMode.xy),uint2(w-1,h-1));
+    float3 a = Before[q].rgb, b = After[r].rgb;
     if (SizeMode.z == 3) {
         float2 xy = a.xy*2-1;
         float3 n = float3(xy,1-abs(xy.x)-abs(xy.y));

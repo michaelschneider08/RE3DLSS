@@ -133,6 +133,7 @@ struct Settings {
     // but noisy at the game's own (sparse half-size rays): 3 Auto (default since 2026-11-19, ini key
     // RrDenoiser so everyone moves to it once) picks 1 when the game traces at the render size, else 0.
     // guideView: debug view of one guide (not saved).
+    bool fastRays = true;
     bool redstone = false, rayGI = true, raySpec = true;
     float giStability = 0.75f;
     float giSmoothing = 0.5f;
@@ -180,6 +181,7 @@ void LoadSettings() {
     if (g_set.mode < 0 || g_set.mode >= kModeCount) g_set.mode = 0;
     reshade::get_config_value(nullptr, RD_PRODUCT, "RayReconstruction", g_set.rr);
     reshade::get_config_value(nullptr, RD_PRODUCT, "FSRRayRegeneration", g_set.redstone);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FSRFastRays", g_set.fastRays);
     reshade::get_config_value(nullptr, RD_PRODUCT, "FSRRayGI", g_set.rayGI);
     reshade::get_config_value(nullptr, RD_PRODUCT, "FSRGIStability", g_set.giStability);
     reshade::get_config_value(nullptr, RD_PRODUCT, "FSRGISmoothing", g_set.giSmoothing);
@@ -209,6 +211,7 @@ void SaveSettings() {
     reshade::set_config_value(nullptr, RD_PRODUCT, "Mode", g_set.mode);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RayReconstruction", g_set.rr);
     reshade::set_config_value(nullptr, RD_PRODUCT, "FSRRayRegeneration", g_set.redstone);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "FSRFastRays", g_set.fastRays);
     reshade::set_config_value(nullptr, RD_PRODUCT, "FSRRayGI", g_set.rayGI);
     reshade::set_config_value(nullptr, RD_PRODUCT, "FSRGIStability", g_set.giStability);
     reshade::set_config_value(nullptr, RD_PRODUCT, "FSRGISmoothing", g_set.giSmoothing);
@@ -2904,12 +2907,24 @@ void UpscalerOverlay() {
              "halos). 0 = off. For DLSS and Ray Reconstruction it runs after them; for FSR it's FSR's own.");
         ImGui::SeparatorText("Ray tracing");
         ImGui::BeginDisabled(ResolvedTech() != Tech::Fsr);
-        changed |= ImGui::Checkbox("FSR Ray Regeneration (experimental)", &g_set.redstone);
+        auto rayOption = [&](const char* name, bool& value) {
+            bool next = value;
+            if (!ImGui::Checkbox(name, &next)) return;
+            std::scoped_lock lock(g_resMutex, g_rtMutex);
+            value = next;
+            changed = true;
+            rayResetPending = true;
+            g_set.rayDebug = 0;
+            Log("Redstone %s: %s", name, next ? "on" : "off");
+        };
+        rayOption("FSR Ray Regeneration (experimental)", g_set.redstone);
         Help("AMD Redstone for GI and reflections. Requires FSR, in-game ray tracing, a supported Radeon and "
              "amd_fidelityfx_denoiser_dx12.dll. Motion is estimated from the camera.");
         ImGui::EndDisabled();
         if (g_set.redstone && ResolvedTech() == Tech::Fsr) {
-            changed |= ImGui::Checkbox("Diffuse GI stabilization", &g_set.rayGI);
+            rayOption("Fast Ray Regeneration", g_set.fastRays);
+            Help("Half width and height for the AMD denoisers. May soften fine reflections. Disable for full detail.");
+            rayOption("Diffuse GI stabilization", g_set.rayGI);
             Help("Filters residual noise in the game's indirect lighting. May soften detail during motion.");
             if (g_set.rayGI) {
                 changed |= ImGui::SliderFloat("GI stability", &g_set.giStability, 0.f, 1.f, "%.2f");
@@ -2920,7 +2935,7 @@ void UpscalerOverlay() {
                 changed |= ImGui::SliderFloat("GI spatial smoothing", &g_set.giSpatial, 0.f, 1.f, "%.2f");
                 Help("Softens patches of indirect light on similar surfaces before temporal smoothing. Zero disables it.");
             }
-            changed |= ImGui::Checkbox("Reflections", &g_set.raySpec);
+            rayOption("Reflections", g_set.raySpec);
             static const char* views[] = {"Off", "Game left / Redstone right", "GI before", "GI after",
                                           "GI difference x8", "Reflections before", "Reflections after", "Reflections difference x8",
                                           "Surface normals (check inputs)"};

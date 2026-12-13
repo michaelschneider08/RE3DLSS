@@ -14,6 +14,11 @@ struct RayState {
     std::string status = "Waiting for ray tracing";
 } rays, giRays;
 
+bool rayResetPending = false;
+unsigned RayExtent(unsigned size) {
+    return g_set.fastRays && size >= 512 ? (size+1)/2 : size;
+}
+
 void DestroySignal(device* dev, RayState& rays) {
     for (auto& t : rays.history) Retire(t);
     Retire(rays.packedCoCg);
@@ -95,7 +100,7 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
         const auto cd = dev->get_resource_desc(chroma);
         if (!w || !h || cd.texture.width != w || cd.texture.height != h || cd.texture.format != format::r16g16b16a16_float)
             return status = "Unexpected GI chroma format", false;
-        if (!fsr::PrepareRay(true,w,h,status)) return false;
+        if (!fsr::PrepareRay(true,RayExtent(w),RayExtent(h),status)) return false;
     }
     if (td.texture.width != w || td.texture.height != h || td.texture.format != format::r32_uint ||
         !dd.texture.width || !dd.texture.height || bd.texture.width != dd.texture.width ||
@@ -108,16 +113,16 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
         return status = "Missing RT camera", false;
     in.diffuse = gi;
     in.stability = std::fmin(1.f,std::fmax(0.f,g_set.giStability));
-    in.w = w;
-    in.h = h;
+    in.w = RayExtent(w);
+    in.h = RayExtent(h);
     in.frame = static_cast<unsigned>(g_replaced);
-    in.jx = JitterX(scene,w);
-    in.jy = JitterY(scene,h);
+    in.jx = JitterX(scene,in.w);
+    in.jy = JitterY(scene,in.h);
     in.proj[8] = in.proj[9] = 0;
     // RE3 can keep 1920x1080 signal textures even for a 1280x720 G-buffer.
     // The guide shader maps signal centers to depth texels in normalized UVs.
     in.reset = rays.depthWidth != dd.texture.width || rays.depthHeight != dd.texture.height ||
-               rays.last == ~0ull || rays.last + 1 != g_replaced || CameraCut(scene) || rays.result.w != w || rays.result.h != h;
+               rays.last == ~0ull || rays.last + 1 != g_replaced || CameraCut(scene) || rays.result.w != in.w || rays.result.h != in.h;
     float constants[40] = {};
     memcpy(constants,scene+56,64);
     memcpy(constants+16,scene+kPrevViewProj,64);
@@ -125,8 +130,8 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
         constants[32+i] = scene[31+4*i];
         in.delta[i] = in.reset ? 0.f : rays.eye[i]-constants[32+i];
     }
-    constants[36] = float(w);
-    constants[37] = float(h);
+    constants[36] = float(in.w);
+    constants[37] = float(in.h);
     constants[38] = in.proj[11] < 0 ? -1.f : 1.f;
     resource_view inputs[] = {RtView(dev,depth,format::r32_float_x8_uint,false),
         RtView(dev,base,RtSrvFormat(bd.texture.format),false),RtView(dev,normal,RtSrvFormat(nd.texture.format),false),
@@ -134,8 +139,8 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
         gi ? RtView(dev,chroma,format::r16g16b16a16_float,false) : rays.ray.srv};
     for (auto v : inputs) if (!v.handle) return status = "Cannot read RT inputs", false;
     if (!RayPipeline(dev,rays,0) || !RayPipeline(dev,rays,1)) return status = "Ray shader setup failed", false;
-    auto ensure = [&](Texture& t, format fmt) {
-        if (!Ensure(dev,t,w,h,fmt,resource_usage::shader_resource | write | src,write,"FSR ray")) return false;
+    auto ensure = [&](Texture& t, format fmt, bool reduced = false) {
+        if (!Ensure(dev,t,reduced ? in.w : w,reduced ? in.h : h,fmt,resource_usage::shader_resource | write | src,write,"FSR ray")) return false;
         // Texture's second view is retired together with the resource.
         if (!t.rtv.handle) dev->create_resource_view(t.res,write,resource_view_desc(fmt),&t.rtv);
         return t.srv.handle && t.rtv.handle;
@@ -143,10 +148,10 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
     constexpr auto half4 = format::r16g16b16a16_float;
     resource_view outputs[5];
     for (int i=0; i<5; ++i) {
-        if (!ensure(rays.guides[i],i ? half4 : format::r32_float)) return status = "Guide allocation failed", false;
+        if (!ensure(rays.guides[i],i ? half4 : format::r32_float,true)) return status = "Guide allocation failed", false;
         outputs[i] = rays.guides[i].rtv;
     }
-    if (!ensure(rays.result,half4) || !ensure(rays.packed,format::r32_uint) ||
+    if (!ensure(rays.result,half4,true) || !ensure(rays.packed,format::r32_uint) ||
         !Ensure(dev,rays.backup,w,h,format::r32_uint,src|dst,dst,"reflection backup"))
         return status = "Ray output allocation failed", false;
     if (gi && (!ensure(rays.packedCoCg,half4) || !Ensure(dev,rays.backupCoCg,w,h,half4,src|dst,dst,"GI backup")))
@@ -173,7 +178,7 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
         u.type = descriptor_type::unordered_access_view;
         u.descriptors = uavs;
         cl->push_descriptors(shader_stage::all_compute,layout,2,u);
-        cl->dispatch((w+7)/8,(h+7)/8,1);
+        cl->dispatch(((pass ? w : in.w)+7)/8,((pass ? h : in.h)+7)/8,1);
     };
     for (auto& t : rays.guides) Transition(cl,t,write);
     run(0,inputs,outputs);
@@ -201,6 +206,7 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
     resource_view packOutputs[] = {rays.packed.rtv,rays.packedCoCg.rtv,rays.history[next].rtv};
     if (gi) Transition(cl,rays.packedCoCg,write);
     if (gi) constants[0] = std::fmin(1.f,std::fmax(0.f,g_set.giSpatial));
+    if (gi) constants[1] = in.w != w || in.h != h ? 1.f : 0.f;
     run(1,packInputs,packOutputs);
     if (gi) {
         Transition(cl,rays.packedCoCg,src);
@@ -215,22 +221,33 @@ bool FilterSignal(command_list* cl, const ListState& s, RayState& rays, RaySwap*
     rays.depthWidth = dd.texture.width;
     rays.depthHeight = dd.texture.height;
     if (in.reset) Log("FSR Ray Regeneration: filtering %s at %ux%u, depth %ux%u (history reset)",
-                      gi ? "diffuse GI" : "reflections", w, h,rays.depthWidth,rays.depthHeight);
+                      gi ? "diffuse GI" : "reflections", in.w, in.h,rays.depthWidth,rays.depthHeight);
     rays.last = g_replaced;
     ++rays.dispatches;
     if (rays.dispatches == 2 || rays.dispatches == 120 || rays.dispatches % 1800 == 0)
         Log("Redstone %s: %llu dispatches, render %llu, present %llu, reset %d",
             gi ? "GI" : "reflections", rays.dispatches, g_replaced, g_presentCount.load(), int(in.reset));
     if (in.reset || status.rfind("Filtering",0) != 0)
-        status = "Filtering at " + std::to_string(w) + "x" + std::to_string(h);
+        status = "Filtering at " + std::to_string(in.w) + "x" + std::to_string(in.h);
     return true;
 }
 
 bool RayPass(command_list* cl, const ListState& s, uint32_t id, uint32_t x, uint32_t y, uint32_t z) {
-    if (!g_set.enabled || !g_set.redstone || (id != kRtShadeSpecular && id != kRtShadeDiffuse && id != kRtUpscale)) return false;
+    if (id != kRtShadeSpecular && id != kRtShadeDiffuse && id != kRtUpscale) return false;
     std::lock_guard<std::mutex> resources(g_resMutex);
-    if (g_active != Tech::Fsr || !g_replaced) return false;
+    if (!g_set.enabled || g_active != Tech::Fsr || !g_replaced) return false;
     std::lock_guard<std::mutex> rt(g_rtMutex);
+    if (rayResetPending) {
+        fsr::ResetRayContexts();
+        for (auto* signal : {&giRays, &rays}) {
+            signal->last = signal->captured = ~0ull;
+            signal->latest = -1;
+            signal->status = "Waiting for ray tracing";
+        }
+        rayResetPending = false;
+        Log("Redstone histories reset at render %llu", g_replaced);
+    }
+    if (!g_set.redstone) return false;
     device* dev = cl->get_device();
     auto get = [&](unsigned reg, bool uav = false) { return ComputeView(dev,s.compute,reg,uav); };
     constexpr auto read = resource_usage::shader_resource_non_pixel;
@@ -255,7 +272,7 @@ bool RayPass(command_list* cl, const ListState& s, uint32_t id, uint32_t x, uint
         if (!w || !h || a.texture.format != format::r32_uint || b.texture.format != format::r32_uint ||
             b.texture.width != w || b.texture.height != h) return status = "Unexpected reflection format", false;
         RtWatch(color);
-        if (!fsr::PrepareRay(false,w,h,status)) return false;
+        if (!fsr::PrepareRay(false,RayExtent(w),RayExtent(h),status)) return false;
         for (Texture* t : {&rays.raw,&rays.ray})
             if (!Ensure(dev,*t,w,h,format::r32_uint,resource_usage::shader_resource | dst,dst,"raw ray") ||
                 !t->srv.handle) return status = "Ray capture allocation failed", false;
